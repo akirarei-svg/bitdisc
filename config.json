@@ -1,0 +1,18 @@
+{
+  "proxy_url": "",
+  "piped_instances": [
+    "https://pipedapi.kavin.rocks",
+    "https://api.piped.private.coffee",
+    "https://pipedapi.adminforge.de"
+  ],
+  "invidious_instances": [
+    "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
+    "https://yewtu.be"
+  ],
+  "cache_dir": "/tmp/sdcard/bitdisc_cache",
+  "prefer_format": "m4a",
+  "default_volume": 65,
+  "cache_max_tracks": 3,
+  "offline_cache": false
+}

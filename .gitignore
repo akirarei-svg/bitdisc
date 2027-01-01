@@ -1,0 +1,38 @@
+# Build & packaging outputs
+build/
+dist/
+*.zip
+*.o
+*.d
+*.a
+*.so
+*.so.*
+
+# Sensitive credentials, cookies & personal playlists (NEVER commit)
+sp_token.json
+**/sp_token.json
+yt_cookie.txt
+**/yt_cookie.txt
+cookies.txt
+**/cookies.txt
+sp_cookie.txt
+**/sp_cookie.txt
+sp_playlists.txt
+**/sp_playlists.txt
+*.pem
+*.key
+.env
+.env.*
+
+# Runtime caches & logs
+bitdisc.log
+*.log
+bitdisc_cache/
+bitdisc_profile/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
