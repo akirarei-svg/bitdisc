@@ -108,3 +108,17 @@ func TestParseYTMusicBrowseTracksAndCollections(t *testing.T) {
 		t.Fatalf("unexpected continuation parse: added=%d tok=%q err=%v", added, tok, err)
 	}
 }
+
+func TestIsYTMusicLoggedOut(t *testing.T) {
+	out := []byte(`{"responseContext":{"serviceTrackingParams":[{"service":"GFEEDBACK","params":[{"key":"logged_in","value":"0"}]}]}}`)
+	in := []byte(`{"responseContext":{"serviceTrackingParams":[{"service":"GFEEDBACK","params":[{"key":"logged_in","value":"1"}]}]}}`)
+	if !isYTMusicLoggedOut(out) {
+		t.Fatal("expected logged_in=0 to be detected")
+	}
+	if isYTMusicLoggedOut(in) {
+		t.Fatal("expected logged_in=1 not to be flagged")
+	}
+	if isYTMusicLoggedOut([]byte(`{}`)) {
+		t.Fatal("expected empty response not to be flagged")
+	}
+}

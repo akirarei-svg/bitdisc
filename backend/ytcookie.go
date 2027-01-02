@@ -252,7 +252,39 @@ func postYTMusicAuth(client *http.Client, cookie YTCookie, endpoint string, payl
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("YT Music HTTP %d", resp.StatusCode)
 	}
+	if isYTMusicLoggedOut(raw) {
+		logEvent("COOKIE logged_in=0 endpoint=%s", endpoint)
+		return nil, errors.New("Cookie kadaluarsa / logout — perbarui yt_cookie.txt")
+	}
 	return raw, nil
+}
+
+func isYTMusicLoggedOut(raw []byte) bool {
+	var root struct {
+		ResponseContext struct {
+			ServiceTrackingParams []struct {
+				Service string `json:"service"`
+				Params  []struct {
+					Key   string `json:"key"`
+					Value string `json:"value"`
+				} `json:"params"`
+			} `json:"serviceTrackingParams"`
+		} `json:"responseContext"`
+	}
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return false
+	}
+	for _, st := range root.ResponseContext.ServiceTrackingParams {
+		if st.Service != "GFEEDBACK" {
+			continue
+		}
+		for _, p := range st.Params {
+			if p.Key == "logged_in" {
+				return p.Value == "0"
+			}
+		}
+	}
+	return false
 }
 
 func extractBestThumbURL(m map[string]any) string {
