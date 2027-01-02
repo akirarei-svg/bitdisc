@@ -7738,10 +7738,38 @@ static void show_quick(void)
     words(page, C3 - 13, L1, SZ + 26, 1, F16, 0xFFFFFF, "USB");
 
     icon_circle(page, C1, ROW2, SZ, IC_GRAPHIC_EQ, e_on, 0x38200D, 0xFB923C, q_toggle_eq,     0,     open_from_panel, S_EQ,        3);
-    icon_circle(page, C2, ROW2, SZ, IC_TIMER,      t_on, 0x35290C, 0xFBBF24, open_from_panel, S_NAP, open_from_panel, S_NAP,       4);
+    lv_obj_t *tb = icon_circle(page, C2, ROW2, SZ, "", t_on, 0x35290C, 0xFBBF24, open_from_panel, S_NAP, open_from_panel, S_NAP, 4);
+    uint32_t t_col = t_on ? 0xFBBF24 : 0xFFFFFF;
+    lv_obj_clear_flag(filled(tb, 22, 10, 10, 2, 1, t_col), LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(filled(tb, 26, 12, 2, 3, 0, t_col), LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(filled(tb, 14, 16, 3, 3, 1, t_col), LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(filled(tb, 37, 16, 3, 3, 1, t_col), LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t *sw_ring = box(tb, 13, 15, 28, 28);
+    lv_obj_set_style_radius(sw_ring, 14, 0);
+    lv_obj_set_style_border_width(sw_ring, 2, 0);
+    lv_obj_set_style_border_color(sw_ring, rgb(t_col), 0);
+    lv_obj_set_style_border_opa(sw_ring, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(sw_ring, LV_OBJ_FLAG_CLICKABLE);
     if (t_on) {
-        view.angle = nap.at_end ? 360 : nap_angle();
-        view.ring = thin_ring(C2 - 4, ROW2 - 4, SZ + 8, 3, 0xFBBF24, view.angle);
+        int ang = nap.at_end ? 360 : nap_angle();
+        lv_obj_t *pie = lv_arc_create(tb);
+        lv_obj_remove_style_all(pie);
+        lv_obj_clear_flag(pie, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_pos(pie, 18, 20);
+        lv_obj_set_size(pie, 18, 18);
+        lv_arc_set_rotation(pie, 270);
+        lv_arc_set_bg_angles(pie, 0, 360);
+        lv_obj_set_style_arc_opa(pie, LV_OPA_TRANSP, LV_PART_MAIN);
+        lv_obj_set_style_arc_width(pie, 9, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_color(pie, rgb(0xFBBF24), LV_PART_INDICATOR);
+        lv_obj_set_style_arc_opa(pie, LV_OPA_COVER, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_rounded(pie, false, LV_PART_INDICATOR);
+        if (ang <= 0)
+            lv_obj_add_flag(pie, LV_OBJ_FLAG_HIDDEN);
+        else
+            lv_arc_set_angles(pie, (uint16_t)(ang >= 360 ? 0 : 360 - ang), 360);
+        view.angle = ang;
+        view.ring = pie;
     }
     icon_circle(page, C3, ROW2, SZ, IC_DARK_MODE,  n_on, 0x231B3A, 0xA78BFA, q_toggle_night,  0,     open_from_panel, S_NIGHT,     5);
     words(page, C1 - 13, L2, SZ + 26, 1, F16, 0xFFFFFF, "EQ");
@@ -9671,8 +9699,19 @@ static int refresh(int next)
     if (screen == S_HOME || screen == S_PLAYER || screen == S_QUICK) {
         dirty |= minutes_went();
         int angle = nap.at_end ? 360 : nap_angle();
-        if (view.ring && abs(angle - view.angle) >= 2) /* a step that can be seen, no more often */
+        if (screen == S_QUICK && view.ring) {
+            if (abs(angle - view.angle) >= 1) {
+                view.angle = angle;
+                if (angle <= 0) {
+                    lv_obj_add_flag(view.ring, LV_OBJ_FLAG_HIDDEN);
+                } else {
+                    lv_obj_clear_flag(view.ring, LV_OBJ_FLAG_HIDDEN);
+                    lv_arc_set_angles(view.ring, (uint16_t)(angle >= 360 ? 0 : 360 - angle), 360);
+                }
+            }
+        } else if (view.ring && abs(angle - view.angle) >= 2) { /* a step that can be seen, no more often */
             lv_arc_set_angles(view.ring, 0, (uint16_t)(view.angle = angle));
+        }
         if (screen == S_QUICK && view.text && nap.until > 0) {
             char tbuf[20];
             quick_timer_label(tbuf, sizeof(tbuf));
