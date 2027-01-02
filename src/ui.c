@@ -7722,6 +7722,7 @@ static void show_quick(void)
     lv_obj_add_flag(o, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_PRESS_LOCK);
     lv_obj_add_event_cb(o, light_event, LV_EVENT_ALL, NULL);
 
+    bool w_run = bd_wifi_running();
     bool w_on = home_wifi_up();
     bool b_on = bt.state != BT_OFF;
     bool u_on = port_feeds();
@@ -7730,7 +7731,9 @@ static void show_quick(void)
     bool n_on = (night != NIGHT_OFF);
 
     enum { SZ = 54, C1 = 65, C2 = 153, C3 = 241, ROW1 = 114, ROW2 = 200, L1 = ROW1 + SZ + 4, L2 = ROW2 + SZ + 6 };
-    icon_circle(page, C1, ROW1, SZ, IC_WIFI,       w_on, 0x0E2F21, 0x34D399, q_toggle_wifi,   0,     open_from_panel, S_WIFI,      0);
+    lv_obj_t *wb = icon_circle(page, C1, ROW1, SZ, IC_WIFI, w_run, 0x0E2F21, 0x34D399, q_toggle_wifi, 0, open_from_panel, S_WIFI, 0);
+    if (w_run && !w_on)
+        lv_obj_set_style_text_opa(lv_obj_get_child(wb, 0), LV_OPA_40, 0);
     icon_circle(page, C2, ROW1, SZ, IC_BLUETOOTH,  b_on, 0x0F253D, 0x60A5FA, q_toggle_bt,     0,     open_from_panel, S_BLUETOOTH, 1);
     icon_circle(page, C3, ROW1, SZ, IC_USB,        u_on, 0x0E2B2F, 0x2DD4BF, open_from_panel, S_USB, open_from_panel, S_USB,       2);
     words(page, C1 - 13, L1, SZ + 26, 1, F16, 0xFFFFFF, "Wi-Fi");
