@@ -232,17 +232,52 @@ func parseInnertubeMeta(meta string) (string, int) {
 	return sanitizeField(artist), dur
 }
 
-func parseInnertubeSearchJSON(raw []byte) ([]Track, error) {
+const searchMaxTracks = 60
+
+func extractContinuationToken(node any) string {
+	switch v := node.(type) {
+	case map[string]any:
+		if nc, ok := v["nextContinuationData"].(map[string]any); ok {
+			if tok, ok := nc["continuation"].(string); ok && tok != "" {
+				return tok
+			}
+		}
+		if cc, ok := v["continuationCommand"].(map[string]any); ok {
+			if tok, ok := cc["token"].(string); ok && tok != "" {
+				return tok
+			}
+		}
+		for _, child := range v {
+			if tok := extractContinuationToken(child); tok != "" {
+				return tok
+			}
+		}
+	case []any:
+		for _, elem := range v {
+			if tok := extractContinuationToken(elem); tok != "" {
+				return tok
+			}
+		}
+	}
+	return ""
+}
+
+func parseInnertubeSearchPage(raw []byte, seen map[string]bool, limit int) ([]Track, string, error) {
 	var root any
 	if err := json.Unmarshal(raw, &root); err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	seen := make(map[string]bool)
+	if seen == nil {
+		seen = make(map[string]bool)
+	}
+	if limit <= 0 {
+		limit = searchMaxTracks
+	}
 	var out []Track
 
 	var walk func(node any)
 	walk = func(node any) {
-		if len(out) >= 20 {
+		if len(out) >= limit {
 			return
 		}
 		switch v := node.(type) {
@@ -264,7 +299,112 @@ func parseInnertubeSearchJSON(raw []byte) ([]Track, error) {
 		}
 	}
 	walk(root)
-	return out, nil
+	return out, extractContinuationToken(root), nil
+}
+
+func parseInnertubeSearchJSON(raw []byte) ([]Track, error) {
+	tracks, _, err := parseInnertubeSearchPage(raw, nil, searchMaxTracks)
+	return tracks, err
+}
+
+func parseInnertubeTopArtist(raw []byte, query string) (name, browseID, thumbURL string) {
+	var root any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return "", "", ""
+	}
+	qLow := strings.ToLower(strings.TrimSpace(query))
+	if len(qLow) < 2 {
+		return "", "", ""
+	}
+	var found bool
+	var walk func(node any)
+	walk = func(node any) {
+		if found {
+			return
+		}
+		switch v := node.(type) {
+		case []any:
+			for _, elem := range v {
+				walk(elem)
+			}
+		case map[string]any:
+			if r, ok := v["musicResponsiveListItemRenderer"].(map[string]any); ok {
+				cols, ok := r["flexColumns"].([]any)
+				if !ok || len(cols) == 0 {
+					return
+				}
+				title, _ := extractRunsText(cols[0])
+				if title == "" {
+					return
+				}
+				tLow := strings.ToLower(strings.TrimSpace(title))
+				if !strings.Contains(tLow, qLow) && !strings.Contains(qLow, tLow) {
+					return
+				}
+				bid := ""
+				if nav, ok := r["navigationEndpoint"].(map[string]any); ok {
+					if be, ok := nav["browseEndpoint"].(map[string]any); ok {
+						if id, ok := be["browseId"].(string); ok {
+							bid = sanitizeField(id)
+						}
+					}
+				}
+				turl := extractBestThumbURL(r)
+				if turl != "" {
+					name = sanitizeField(title)
+					browseID = bid
+					thumbURL = turl
+					found = true
+				}
+				return
+			}
+			for _, child := range v {
+				walk(child)
+			}
+		}
+	}
+	walk(root)
+	return name, browseID, thumbURL
+}
+
+func searchInnertubeArtist(client *http.Client, query string) (name, browseID, thumbURL string) {
+	payload := map[string]any{
+		"context": map[string]any{
+			"client": map[string]any{
+				"clientName":    "WEB_REMIX",
+				"clientVersion": "1.20250101.00.00",
+				"hl":            "en",
+				"gl":            "US",
+			},
+		},
+		"query":  query,
+		"params": "EgWKAQIgAWoKEAkQBRAKEAMQBA%3D%3D",
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", "", ""
+	}
+	fast := &http.Client{Transport: client.Transport, Timeout: 4 * time.Second}
+	req, err := http.NewRequest(http.MethodPost, "https://music.youtube.com/youtubei/v1/search?prettyPrint=false", bytes.NewReader(body))
+	if err != nil {
+		return "", "", ""
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "https://music.youtube.com")
+	req.Header.Set("User-Agent", ytWebUA)
+	resp, err := fast.Do(req)
+	if err != nil {
+		return "", "", ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", ""
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", "", ""
+	}
+	return parseInnertubeTopArtist(raw, query)
 }
 
 func extractRunsText(col any) (string, string) {
@@ -478,12 +618,56 @@ func searchInnertube(client *http.Client, query string) ([]Track, error) {
 	if vd := extractVisitorData(raw); vd != "" {
 		setLastVisitorData(vd)
 	}
-	tracks, err := parseInnertubeSearchJSON(raw)
+	seen := make(map[string]bool)
+	tracks, cont, err := parseInnertubeSearchPage(raw, seen, searchMaxTracks)
 	if err != nil {
 		return nil, err
 	}
 	if len(tracks) == 0 {
 		return nil, errors.New("ytm returned 0 songs")
+	}
+	fast := &http.Client{Transport: client.Transport, Timeout: 4 * time.Second}
+	for page := 1; page < 3 && cont != "" && len(tracks) < searchMaxTracks; page++ {
+		p2 := map[string]any{
+			"context": map[string]any{
+				"client": map[string]any{
+					"clientName":    "WEB_REMIX",
+					"clientVersion": "1.20250101.00.00",
+					"hl":            "en",
+					"gl":            "US",
+				},
+			},
+			"continuation": cont,
+		}
+		b2, merr := json.Marshal(p2)
+		if merr != nil {
+			break
+		}
+		qcont := url.QueryEscape(cont)
+		u2 := "https://music.youtube.com/youtubei/v1/search?ctoken=" + qcont + "&continuation=" + qcont + "&type=next&prettyPrint=false"
+		req2, rerr := http.NewRequest(http.MethodPost, u2, bytes.NewReader(b2))
+		if rerr != nil {
+			break
+		}
+		req2.Header.Set("Content-Type", "application/json")
+		req2.Header.Set("Origin", "https://music.youtube.com")
+		req2.Header.Set("User-Agent", ytWebUA)
+		resp2, derr := fast.Do(req2)
+		if derr != nil {
+			break
+		}
+		raw2, ierr := io.ReadAll(io.LimitReader(resp2.Body, 2<<20))
+		status2 := resp2.StatusCode
+		resp2.Body.Close()
+		if status2 != http.StatusOK || ierr != nil {
+			break
+		}
+		more, nextCont, perr := parseInnertubeSearchPage(raw2, seen, searchMaxTracks-len(tracks))
+		if perr != nil || len(more) == 0 {
+			break
+		}
+		tracks = append(tracks, more...)
+		cont = nextCont
 	}
 	return tracks, nil
 }

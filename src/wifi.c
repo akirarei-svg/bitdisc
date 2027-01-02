@@ -1,837 +1,558 @@
-#include "app.h"
+#include "wifi.h"
 
 #include <ctype.h>
-#include <errno.h>
-#include <signal.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/wait.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
-#define WIFI_MAX_ROWS 32
-#define WIFI_TIMEOUT_MS 90000U
-#define WIFI_STOP_MS 5000U
+#include "guard.h"
+#include "http.h"
+#include "store.h"
+#include <net/if.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include "util.h"
+
+#define MAX_SAVED 12
+
+/* Below this the script doesn't stay with the channel it knew either. */
+#define FAINT (-75)
+
+#define HEADER "ctrl_interface=/tmp/rimakata-wifi/ctrl\nupdate_config=0\n"
+
+static char script_path[600], stock_conf[600];
+static bool is_up, ending, ext_owner; /* ending: called off, and perhaps not gone yet */
+static atomic_bool use_disc = true;
+
+/* In memory only, like everything in /tmp: the file has the passwords of the Disc's own networks in it. */
+#define RAM_DIR "/tmp/rimakata-wifi"
+
+void wifi_init(const char *script, const char *disc)
+{
+    snprintf(stock_conf, sizeof(stock_conf), "%s", disc ? disc : "");
+    snprintf(script_path, sizeof(script_path), "%s", script);
+    is_up = false;
+    use_disc = true;
+    char old[600];
+    unlink(store_path("wifi-semua.conf", old, sizeof(old))); /* up to 1.2.1 it was made there, and a power cut could leave it */
+}
+
+static bool ext_wlan_up(void)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return false;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, IFNAMSIZ, "wlan0");
+    bool ok = ioctl(fd, SIOCGIFADDR, &ifr) == 0;
+    close(fd);
+    return ok;
+}
+
+void wifi_set_ext_owner(bool on)
+{
+    ext_owner = on;
+}
+
+void wifi_use_disc(bool on)
+{
+    use_disc = on;
+}
+
+static size_t from_hex(const char *hex, unsigned char *out)
+{
+    size_t n = strlen(hex) / 2;
+    if (n > 32)
+        n = 32;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned int byte = 0;
+        sscanf(hex + i * 2, "%2x", &byte);
+        out[i] = (unsigned char)byte;
+    }
+    return n;
+}
+
+/* wpa_cli prints unusual bytes as \xNN. */
+static size_t unescape(const char *in, unsigned char *out)
+{
+    size_t n = 0;
+    while (*in && n < 32) {
+        unsigned int byte;
+        if (in[0] == '\\' && in[1] == 'x' && isxdigit((unsigned char)in[2]) && isxdigit((unsigned char)in[3])) {
+            sscanf(in + 2, "%2x", &byte);
+            out[n++] = (unsigned char)byte;
+            in += 4;
+        } else if (in[0] == '\\' && in[1]) {
+            out[n++] = in[1] == 'n' ? '\n' : in[1] == 't' ? '\t' : in[1] == 'r' ? '\r' : in[1] == 'e' ? 27 : (unsigned char)in[1];
+            in += 2;
+        } else
+            out[n++] = (unsigned char)*in++;
+    }
+    out[n] = 0;
+    return n;
+}
+
+/* What follows "ssid=" in such a file, as hex digits. False when that is no name. The row may be changed. */
+static bool name_in(char *row, char out[65])
+{
+    char *end = strrchr(row, '"');
+    unsigned char raw[33];
+    size_t n = 0;
+    if (*row == '"' && end > row) {
+        n = (size_t)(end - row - 1);
+        n = n > 32 ? 32 : n;
+        memcpy(raw, row + 1, n);
+    } else if (*row == 'P' && row[1] == '"' && end > row + 1) {
+        *end = '\0';
+        n = unescape(row + 2, raw);
+    } else if (strspn(row, "0123456789abcdefABCDEF") == strlen(row) && strlen(row) <= 64)
+        n = from_hex(row, raw);
+    out[0] = '\0';
+    for (size_t i = 0; i < n; ++i)
+        sprintf(out + i * 2, "%02x", raw[i]);
+    return n > 0;
+}
+
+/* Where to look first: a number made from the name of the network, its channel in MHz, and how often that was for nothing, each time in a row.
+ * After MISSES of them it is left out, and those times count on, until MISSES_OVER. */
+typedef struct {
+    uint64_t name;
+    int mhz, missed;
+} place;
+
+#define PLACE_FILE "wifi-dekat"
+#define PLACE "%016" PRIx64 " %d %d\n"
+#define MISSES 2
+#define MISSES_OVER 10
+
+static bool a_channel(int mhz)
+{
+    return (mhz >= 2412 && mhz <= 2484) || (mhz >= 4900 && mhz <= 7200);
+}
+
+static bool last_place(place *p)
+{
+    char path[600], *data = read_file(store_path(PLACE_FILE, path, sizeof(path)), 100, NULL), same[60];
+    bool ok = data && sscanf(data, "%16" SCNx64 " %5d %3d", &p->name, &p->mhz, &p->missed) == 3;
+    if (ok) {
+        snprintf(same, sizeof(same), PLACE, p->name, p->mhz, p->missed);
+        ok = !strcmp(data, same) && a_channel(p->mhz) && p->missed >= 0 && p->missed <= MISSES_OVER;
+    }
+    free(data);
+    return ok;
+}
+
+static void keep_place(const place *p)
+{
+    char row[60], path[600];
+    write_file(store_path(PLACE_FILE, path, sizeof(path)), row, (size_t)snprintf(row, sizeof(row), PLACE, p->name, p->mhz, p->missed));
+}
+
+static void forget_place(void)
+{
+    char path[600];
+    unlink(store_path(PLACE_FILE, path, sizeof(path)));
+}
+
+/* The names in the file, in its order: wpa_supplicant lists the networks like that. */
+static char listed[60][65];
+static int listed_count;
+
+/* Goes through the finished file. With a place to look at first, it also makes the file for that: the networks of that name only, and only there. */
+static void look_through(const char *all, const char *near_path)
+{
+    place last;
+    char row[600], name[65] = "", *data = NULL;
+    size_t length = 0;
+    const char *block = NULL;
+    bool found = false;
+    FILE *f = near_path && last_place(&last) ? open_memstream(&data, &length) : NULL;
+    listed_count = 0;
+    for (const char *from = all, *next; *from; from = next) {
+        next = from + strcspn(from, "\n");
+        next += *next == '\n';
+        const char *word = from + strspn(from, " \t");
+        if (!block && !strncmp(word, "network={", 9)) {
+            block = from;
+            name[0] = '\0';
+        } else if (block && !strncmp(word, "ssid=", 5)) {
+            snprintf(row, sizeof(row), "%.*s", (int)strcspn(word + 5, "\r\n"), word + 5);
+            name_in(row, name);
+        } else if (block && *word == '}') {
+            if (listed_count < (int)ARRAY_LEN(listed))
+                memcpy(listed[listed_count++], name, sizeof(name));
+            if (f && name[0] && hash_text(name) == last.name) {
+                fprintf(f, "%.*s\tscan_freq=%d\n}\n", (int)(from - block), block, last.mhz);
+                found = true;
+            }
+            block = NULL;
+        } else if (f && !block)
+            fprintf(f, "%.*s", (int)(next - from), from);
+    }
+    if (f && (fclose(f) || !found)) /* nobody knows that network any more */
+        forget_place();
+    else if (f && (last.missed < MISSES || last.missed >= MISSES_OVER))
+        write_file(near_path, data, length);
+    free(data);
+}
+
+/* The file for wpa_supplicant: our own networks first, then those of the Disc's Settings as they are there.
+ * It is made anew each time, so a network added on the Disc works here at once. */
+static bool make_config(char *path, size_t size, bool to_join)
+{
+    char own[600], *mine = read_file(store_path("wifi.conf", own, sizeof(own)), 8192, NULL), *data = NULL;
+    char *theirs = use_disc ? read_file(stock_conf, 65536, NULL) : NULL, *next = NULL;
+    size_t length = 0;
+    FILE *f = open_memstream(&data, &length);
+    bool ok = f != NULL, inside = false;
+    if (f) {
+        fprintf(f, "%s", mine ? mine : HEADER);
+        for (char *row = theirs ? strtok_r(theirs, "\r\n", &next) : NULL; row; row = strtok_r(NULL, "\r\n", &next)) {
+            const char *word = row + strspn(row, " \t");
+            if (!inside && !strncmp(word, "country=", 8))
+                fprintf(f, "%s\n", word);
+            inside |= !strncmp(word, "network={", 9);
+            if (inside && strncmp(word, "disabled=", 9))
+                fprintf(f, "%s\n", row);
+            inside &= *word != '}';
+        }
+        if (inside) /* cut off: a half entry would make the whole file useless */
+            fprintf(f, "}\n");
+        mkdir(RAM_DIR, 0700);
+        snprintf(path, size, RAM_DIR "/semua-%d.conf", (int)getpid());
+        ok = fclose(f) == 0 && write_file(path, data, length);
+        char near_path[640];
+        snprintf(near_path, sizeof(near_path), "%s.dekat", path);
+        if (ok)
+            look_through(data, to_join ? near_path : NULL);
+    }
+    free(data);
+    free(mine);
+    free(theirs);
+    return ok;
+}
+
+static int run(const char *command, char *out, size_t size, int limit_ms, atomic_bool *stop)
+{
+    char config[600], file[640];
+    out[0] = '\0';
+    if (!make_config(config, sizeof(config), !strcmp(command, "up")))
+        return -1;
+    int code = run_script(script_path, command, config, out, size, limit_ms, stop);
+    static const char *const made[] = {"", ".dekat", ".semua"}; /* the last one by the script */
+    for (size_t i = 0; i < ARRAY_LEN(made); ++i) {
+        snprintf(file, sizeof(file), "%s%s", config, made[i]);
+        unlink(file); /* read by now, and the passwords in it are not ours to keep */
+    }
+    return code;
+}
 
 typedef struct {
-    char address[18];
-    char ssid_hex[65];
-    char name[128];
-    const char *security;
-    lv_obj_t *subtitle;
-} wifi_entry;
+    char hex[65], key[65]; /* key empty: open network */
+} saved_net;
 
-static lv_obj_t *radio_screen;
-static lv_obj_t *parent_screen;
-static lv_obj_t *toggle_btn;
-static lv_obj_t *refresh_btn;
-static lv_obj_t *list_box;
-static lv_obj_t *spinner;
-static lv_obj_t *status_lbl;
-
-static lv_obj_t *pw_screen;
-static lv_obj_t *pw_title;
-static lv_obj_t *pw_field;
-static lv_obj_t *pw_status;
-static lv_obj_t *pw_keyboard;
-static lv_obj_t *pw_reveal;
-static lv_obj_t *pw_submit;
-static lv_obj_t *pw_forget;
-
-static wifi_entry entries[WIFI_MAX_ROWS];
-static size_t entry_count;
-static wifi_entry *editing_entry;
-static bool editing_has_saved;
-
-static char connected_bssid[18];
-static bool busy;
-static bool stopping;
-static bool timed_out;
-static bool need_scan_after_done;
-static pid_t child_pid;
-static int channel = -1;
-static uint32_t op_started_ms;
-static char rx_line[768];
-static size_t rx_len;
-static bool rx_overflow;
-static char wifi_tx_buf[512];
-static size_t wifi_tx_len;
-
-static const char *kb_lower[] = {
-    "q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "\n",
-    " ", "a", "s", "d", "f", "g", "h", "j", "k", "l", " ", "\n",
-    " ", "ABC", "z", "x", "c", "v", "b", "n", "m", LV_SYMBOL_BACKSPACE, " ", "\n",
-    " ", "1#", "-", "_", " ", ".", " ", ""
-};
-
-static const char *kb_upper[] = {
-    "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P", "\n",
-    " ", "A", "S", "D", "F", "G", "H", "J", "K", "L", " ", "\n",
-    " ", "abc", "Z", "X", "C", "V", "B", "N", "M", LV_SYMBOL_BACKSPACE, " ", "\n",
-    " ", "1#", "-", "_", " ", ".", " ", ""
-};
-
-#define MODE_KEY (LV_BTNMATRIX_CTRL_CLICK_TRIG | LV_BTNMATRIX_CTRL_NO_REPEAT | 4)
-#define KEY_GAP(w) (LV_BTNMATRIX_CTRL_HIDDEN | (w))
-
-static const lv_btnmatrix_ctrl_t kb_letter_ctrl[] = {
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    KEY_GAP(1), 2, 2, 2, 2, 2, 2, 2, 2, 2, KEY_GAP(1),
-    KEY_GAP(1), MODE_KEY, 2, 2, 2, 2, 2, 2, 2, 3, KEY_GAP(1),
-    KEY_GAP(2), MODE_KEY, 2, 2, 8, 2, KEY_GAP(2)
-};
-
-static const char *kb_sym[] = {
-    "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "\n",
-    "!", "@", "#", "$", "%", "^", "&", "*", "(", ")", "+", "=", "\n",
-    "~", "`", "[", "]", "{", "}", "/", "\\", "|", "<", ">", "?", "\n",
-    " ", "abc", ",", ":", ";", "'", "\"", " ", LV_SYMBOL_BACKSPACE, " ", ""
-};
-
-static const lv_btnmatrix_ctrl_t kb_sym_ctrl[] = {
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    KEY_GAP(2), MODE_KEY, 2, 2, 2, 2, 2, 5, 4, KEY_GAP(2)
-};
-
-static void set_busy(bool active)
+static int load_saved(saved_net *list)
 {
-    busy = active;
-    op_started_ms = app_now_ms();
-    if (!toggle_btn || !refresh_btn || !spinner)
-        return;
-    lv_label_set_text(lv_obj_get_child(toggle_btn, 0), child_pid ? "Wi-Fi Off" : "Wi-Fi On");
-    if (active) {
-        lv_obj_add_state(refresh_btn, LV_STATE_DISABLED);
-        lv_obj_clear_flag(spinner, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        if (child_pid && !stopping)
-            lv_obj_clear_state(refresh_btn, LV_STATE_DISABLED);
-        lv_obj_add_flag(spinner, LV_OBJ_FLAG_HIDDEN);
+    char path[600];
+    char *data = read_file(store_path("wifi.conf", path, sizeof(path)), 8192, NULL);
+    int count = 0;
+    for (char *p = data; p && (p = strstr(p, "\tssid=")) && count < MAX_SAVED;) {
+        saved_net n = {0};
+        p += 6;
+        size_t k = strspn(p, "0123456789abcdef");
+        char *end = strchr(p, '}'), *psk = strstr(p, "\tpsk=");
+        if (k && k <= 64 && k % 2 == 0) {
+            memcpy(n.hex, p, k);
+            if (psk && end && psk < end && strspn(psk + 5, "0123456789abcdef") == 64)
+                memcpy(n.key, psk + 5, 64);
+            list[count++] = n;
+        }
     }
+    free(data);
+    return count;
 }
 
-static void clear_rows(void)
+static bool store_saved(const saved_net *list, int count)
 {
-    if (list_box)
-        lv_obj_clean(list_box);
-    entry_count = 0;
+    char data[4096], path[600];
+    int n = snprintf(data, sizeof(data), HEADER);
+    for (int i = 0; i < count; ++i) {
+        n += snprintf(data + n, sizeof(data) - (size_t)n, "network={\n\tssid=%s\n", list[i].hex);
+        n += list[i].key[0] ? snprintf(data + n, sizeof(data) - (size_t)n, "\tkey_mgmt=WPA-PSK\n\tpsk=%s\n}\n", list[i].key)
+                            : snprintf(data + n, sizeof(data) - (size_t)n, "\tkey_mgmt=NONE\n}\n");
+    }
+    return write_file(store_path("wifi.conf", path, sizeof(path)), data, (size_t)n);
 }
 
-static void stop_radio(const char *msg)
+/* The names of the networks the Disc knows, as hex digits. */
+static int load_stock(char (*list)[65], int max)
 {
-    if (!child_pid || stopping)
-        return;
-    kill(-child_pid, SIGTERM);
-    stopping = true;
-    wifi_tx_len = 0;
-    set_busy(true);
-    if (toggle_btn)
-        lv_obj_add_state(toggle_btn, LV_STATE_DISABLED);
-    if (status_lbl)
-        lv_label_set_text(status_lbl, msg);
-}
-
-static void wifi_flush_tx(void)
-{
-    while (channel >= 0 && wifi_tx_len > 0) {
-        ssize_t n = send(channel, wifi_tx_buf, wifi_tx_len, MSG_NOSIGNAL);
-        if (n > 0) {
-            if ((size_t)n < wifi_tx_len)
-                memmove(wifi_tx_buf, wifi_tx_buf + n, wifi_tx_len - (size_t)n);
-            wifi_tx_len -= (size_t)n;
-        } else if (n < 0 && errno == EINTR) {
+    char *data = use_disc ? read_file(stock_conf, 65536, NULL) : NULL, *next = NULL;
+    int count = 0;
+    for (char *row = data ? strtok_r(data, "\r\n", &next) : NULL; row && count < max; row = strtok_r(NULL, "\r\n", &next)) {
+        row += strspn(row, " \t");
+        if (strncmp(row, "ssid=", 5))
             continue;
-        } else {
-            break;
-        }
+        count += name_in(row + 5, list[count]);
     }
+    free(data);
+    return count;
 }
 
-static bool send_wifi_cmd(const char *cmd, const wifi_entry *e, const char *password)
+int wifi_from_disc(void)
 {
-    if (channel < 0 || !child_pid || stopping)
-        return false;
-    if (strcmp(cmd, "scan") != 0 && strcmp(cmd, "forget") != 0 && strcmp(cmd, "auto") != 0) {
-        connected_bssid[0] = '\0';
-        ui_on_wifi_changed(false);
-        for (size_t i = 0; i < entry_count; ++i)
-            lv_label_set_text(entries[i].subtitle, entries[i].security);
-    }
+    char list[40][65];
+    return load_stock(list, 40);
+}
 
-    char req[192];
-    int len = snprintf(req, sizeof(req), "%s\t%s\t%s\t%s\n", cmd,
-                       e ? e->address : "", e ? e->ssid_hex : "",
-                       password ? password : "");
-    if (len < 0 || (size_t)len >= sizeof(req)) {
-        memset(req, 0, sizeof(req));
-        if (status_lbl)
-            lv_label_set_text(status_lbl, "Request too long");
-        return false;
-    }
+bool wifi_has_saved(void)
+{
+    if (ext_owner)
+        return ext_wlan_up();
+    saved_net list[MAX_SAVED];
+    return load_saved(list) > 0 || wifi_from_disc() > 0;
+}
 
-    wifi_flush_tx();
-    bool ok = false;
-    if (wifi_tx_len == 0) {
-        size_t off = 0;
-        ok = true;
-        while (off < (size_t)len) {
-            ssize_t sent = send(channel, req + off, (size_t)len - off, MSG_NOSIGNAL);
-            if (sent > 0) {
-                off += (size_t)sent;
-            } else if (sent < 0 && errno == EINTR) {
+bool wifi_save(const char *hex, const char *password)
+{
+    saved_net list[MAX_SAVED + 1], add = {0};
+    unsigned char name[33];
+    size_t length = strlen(password);
+    if (!*hex || strlen(hex) > 64 || (length && (length < 8 || length > 63)))
+        return false;
+    snprintf(add.hex, sizeof(add.hex), "%s", hex);
+    if (length && !http_wifi_key(password, name, from_hex(hex, name), add.key))
+        return false;
+    wifi_forget(hex);
+    forget_place(); /* it is for this one, and not for the last one, that somebody waits now */
+    int count = load_saved(list + 1);
+    if (count == MAX_SAVED)
+        --count;
+    list[0] = add; /* the newest is tried first */
+    return store_saved(list, count + 1);
+}
+
+void wifi_forget(const char *hex)
+{
+    saved_net list[MAX_SAVED];
+    int count = load_saved(list), kept = 0;
+    for (int i = 0; i < count; ++i)
+        if (strcmp(list[i].hex, hex))
+            list[kept++] = list[i];
+    if (kept != count)
+        store_saved(list, kept);
+    place last;
+    if (last_place(&last) && last.name == hash_text(hex))
+        forget_place();
+}
+
+void wifi_first(const char *hex, int mhz)
+{
+    forget_place(); /* also when there is no room for the new one */
+    if (a_channel(mhz))
+        keep_place(&(place){.name = hash_text(hex), .mhz = mhz});
+}
+
+bool wifi_import(const char *path)
+{
+    char *data = read_file(path, 1000, NULL);
+    if (!data)
+        return false;
+    char *name = data;
+    if (!strncmp(name, "\xEF\xBB\xBF", 3))
+        name += 3;
+    char *password = name + strcspn(name, "\r\n");
+    if (*password) {
+        *password++ = '\0';
+        password += strspn(password, "\r\n");
+        password[strcspn(password, "\r\n")] = '\0';
+    }
+    char hex[65] = "";
+    size_t n = strlen(name);
+    bool ok = n > 0 && n <= 32;
+    for (size_t i = 0; ok && i < n; ++i)
+        sprintf(hex + i * 2, "%02x", (unsigned char)name[i]);
+    ok = ok && wifi_save(hex, password);
+    free(data);
+    return ok;
+}
+
+/* Why the script gave up, for the trace. Only what is known here goes there, so nothing that names a network ever can. */
+static void reason(char *out, size_t size, const char *said)
+{
+    static const char *const words[][2] = {{"address", "joined but no address"}, {"busy", "another program has it"}, {"radio", "the radio doesn't come on"},
+                                           {"silent", "wpa_supplicant doesn't answer"}, {"ended", "wpa_supplicant stopped by itself"}};
+    int near;
+    char state[24];
+    *out = '\0';
+    for (size_t i = 0; i < ARRAY_LEN(words); ++i)
+        if (!strncmp(said, words[i][0], strlen(words[i][0])))
+            snprintf(out, size, ", %s", words[i][1]);
+    if (sscanf(said, "%4d %23[A-Z0-9_]", &near, state) == 2)
+        snprintf(out, size, ", %d networks near, %s", near, state);
+}
+
+/* The script was told to end, and wpa_supplicant along with it, but that takes a moment. Until then the next one would take it for somebody else's. */
+static void wait_for_the_end(void)
+{
+    if (ending)
+        wifi_down();
+}
+
+int wifi_scan(wifi_net *list, int max, atomic_bool *stop)
+{
+    static char out[16384];
+    char why[80] = "";
+    wait_for_the_end();
+    bool was_up = is_up;
+    is_up = true;
+    uint64_t from = now_ms();
+    if (run("scan", out, sizeof(out), 30000, stop) != 0) {
+        bool off = stop && *stop;
+        ending = !was_up; /* what was there before isn't ended along with the script, and it may be connected */
+        if (!off)
+            reason(why, sizeof(why), out);
+        guard_soon("wifi: %s %d ms%s", off ? "looking called off after" : "no list after", (int)(now_ms() - from), why);
+        return -1;
+    }
+    saved_net saved[MAX_SAVED];
+    char theirs[40][65];
+    int known = load_saved(saved), stock = load_stock(theirs, 40), count = 0;
+    char *next = NULL;
+    for (char *row = strtok_r(out, "\n", &next); row; row = strtok_r(NULL, "\n", &next)) {
+        /* bssid, frequency, signal, flags, name */
+        char *field[5];
+        int n = 0;
+        for (char *p = row; p && n < 5; ++n) {
+            field[n] = p;
+            if (n < 4 && (p = strchr(p, '\t')))
+                *p++ = '\0';
+            else if (n == 4)
+                p = NULL;
+        }
+        if (n < 5 || strlen(field[0]) != 17 || !*field[4])
+            continue;
+        unsigned char raw[33];
+        size_t length = unescape(field[4], raw);
+        wifi_net w = {.signal = atoi(field[2]), .mhz = atoi(field[1])};
+        bool blank = true;
+        for (size_t i = 0; i < length; ++i) {
+            sprintf(w.hex + i * 2, "%02x", raw[i]);
+            blank &= raw[i] == 0;
+        }
+        if (blank)
+            continue;
+        text_clean(w.name, sizeof(w.name), (char *)raw);
+        bool secured = strstr(field[3], "WPA") || strstr(field[3], "WEP") || strstr(field[3], "RSN") || strstr(field[3], "SAE") || strstr(field[3], "OWE");
+        w.open = !secured;
+        w.usable = w.open || strstr(field[3], "PSK");
+        for (int i = 0; i < known; ++i)
+            w.saved |= !strcmp(saved[i].hex, w.hex);
+        for (int i = 0; i < stock; ++i)
+            w.disc |= !strcmp(theirs[i], w.hex);
+        w.saved |= w.disc;
+        int at = 0;
+        while (at < count && strcmp(list[at].hex, w.hex))
+            ++at;
+        if (at == count) {
+            if (count == max)
                 continue;
-            } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                size_t rem = (size_t)len - off;
-                if (rem <= sizeof(wifi_tx_buf)) {
-                    memcpy(wifi_tx_buf, req + off, rem);
-                    wifi_tx_len = rem;
-                } else {
-                    ok = false;
-                }
-                break;
-            } else {
-                ok = false;
-                break;
-            }
+            list[count++] = w;
+        } else if (list[at].signal < w.signal)
+            list[at] = w;
+    }
+    for (int i = 1; i < count; ++i) /* saved first, then the strongest */
+        for (int k = i; k > 0 && (list[k].saved > list[k - 1].saved ||
+                                  (list[k].saved == list[k - 1].saved && list[k].signal > list[k - 1].signal)); --k) {
+            wifi_net t = list[k];
+            list[k] = list[k - 1];
+            list[k - 1] = t;
         }
-    } else if (wifi_tx_len + (size_t)len <= sizeof(wifi_tx_buf)) {
-        memcpy(wifi_tx_buf + wifi_tx_len, req, (size_t)len);
-        wifi_tx_len += (size_t)len;
-        wifi_flush_tx();
-        ok = true;
-    }
-    memset(req, 0, sizeof(req));
-    if (!ok) {
-        stop_radio("Wi-Fi service error");
-        return false;
-    }
-    set_busy(true);
-    return true;
+    guard_soon("wifi: %d networks in %d ms", count, (int)(now_ms() - from));
+    return count;
 }
 
-static void do_scan(void)
+/* The number after this word, at the beginning of one of the rows the script wrote. */
+static int number(const char *said, const char *word, int otherwise)
 {
-    if (!send_wifi_cmd("scan", NULL, NULL))
-        return;
-    clear_rows();
-    lv_label_set_text(status_lbl, "Scanning...");
+    for (const char *row = said; row; row = strchr(row, '\n') ? strchr(row, '\n') + 1 : NULL)
+        if (!strncmp(row, word, strlen(word)))
+            return atoi(row + strlen(word));
+    return otherwise;
 }
 
-static bool is_remembered(const wifi_entry *e)
+/* Where it was joined is where it is looked for first the next time. Hardly heard there, it is better looked for everywhere. */
+static void remember(const char *said)
 {
-    char file[180];
-    snprintf(file, sizeof(file), BITDISC_PROFILE_DIR "/wifi-%s", e->ssid_hex);
-    return strcmp(e->security, "WPA/WPA2") == 0 && access(file, F_OK) == 0;
-}
-
-static void refresh_row_subtitle(wifi_entry *e)
-{
-    if (strcmp(connected_bssid, e->address) == 0)
-        lv_label_set_text(e->subtitle, "Connected / Tap to disconnect");
-    else if (is_remembered(e))
-        lv_label_set_text(e->subtitle, "Saved / WPA2");
-    else
-        lv_label_set_text(e->subtitle, e->security);
-}
-
-static void set_mask(bool masked)
-{
-    uint32_t pos = lv_textarea_get_cursor_pos(pw_field);
-    lv_textarea_set_password_mode(pw_field, masked);
-    lv_textarea_set_cursor_pos(pw_field, (int32_t)pos);
-    lv_label_set_text(lv_obj_get_child(pw_reveal, 0), masked ? "Show" : "Hide");
-}
-
-static void on_toggle_mask(lv_event_t *e)
-{
-    (void)e;
-    set_mask(!lv_textarea_get_password_mode(pw_field));
-}
-
-static void close_pw_editor(void)
-{
-    lv_textarea_set_text(pw_field, "");
-    set_mask(true);
-    editing_entry = NULL;
-    lv_scr_load(radio_screen);
-}
-
-static void set_pw_kb_mode(int mode)
-{
-    if (!pw_keyboard)
-        return;
-    if (mode == 1) {
-        lv_btnmatrix_set_map(pw_keyboard, kb_upper);
-        lv_btnmatrix_set_ctrl_map(pw_keyboard, kb_letter_ctrl);
-    } else if (mode == 2) {
-        lv_btnmatrix_set_map(pw_keyboard, kb_sym);
-        lv_btnmatrix_set_ctrl_map(pw_keyboard, kb_sym_ctrl);
-    } else {
-        lv_btnmatrix_set_map(pw_keyboard, kb_lower);
-        lv_btnmatrix_set_ctrl_map(pw_keyboard, kb_letter_ctrl);
-    }
-}
-
-static void on_pw_kb_event(lv_event_t *e)
-{
-    lv_obj_t *kb = lv_event_get_target(e);
-    uint16_t btn_id = lv_btnmatrix_get_selected_btn(kb);
-    if (btn_id == LV_BTNMATRIX_BTN_NONE)
-        return;
-    const char *txt = lv_btnmatrix_get_btn_text(kb, btn_id);
-    if (!txt || !txt[0])
-        return;
-    if (strcmp(txt, "ABC") == 0) {
-        set_pw_kb_mode(1);
-    } else if (strcmp(txt, "abc") == 0) {
-        set_pw_kb_mode(0);
-    } else if (strcmp(txt, "1#") == 0) {
-        set_pw_kb_mode(2);
-    } else if (strcmp(txt, LV_SYMBOL_BACKSPACE) == 0) {
-        lv_textarea_del_char(pw_field);
-    } else {
-        lv_textarea_add_text(pw_field, txt);
-    }
-}
-
-static void open_pw_editor(wifi_entry *e)
-{
-    editing_entry = e;
-    editing_has_saved = is_remembered(e);
-    lv_label_set_text(pw_title, e->name);
-    lv_textarea_set_text(pw_field, "");
-    set_mask(true);
-    lv_textarea_set_placeholder_text(pw_field, editing_has_saved ? "Use saved key" : "Wi-Fi password");
-    lv_label_set_text(pw_status, editing_has_saved ? "Blank = saved key" : "8-63 chars");
-    lv_obj_set_width(pw_submit, editing_has_saved ? 108 : 154);
-    lv_obj_align(pw_submit, LV_ALIGN_TOP_MID, editing_has_saved ? 49 : 0, 285);
-    if (editing_has_saved)
-        lv_obj_clear_flag(pw_forget, LV_OBJ_FLAG_HIDDEN);
-    else
-        lv_obj_add_flag(pw_forget, LV_OBJ_FLAG_HIDDEN);
-    set_pw_kb_mode(0);
-    lv_scr_load(pw_screen);
-}
-
-static void on_forget(lv_event_t *e)
-{
-    (void)e;
-    if (editing_entry && child_pid && !busy && send_wifi_cmd("forget", editing_entry, NULL))
-        close_pw_editor();
-}
-
-static void on_pw_event(lv_event_t *e)
-{
-    if (lv_event_get_code(e) != LV_EVENT_READY) {
-        close_pw_editor();
-        return;
-    }
-    const char *val = lv_textarea_get_text(pw_field);
-    size_t len = strlen(val);
-    size_t printable = 0;
-    while (val[printable] >= ' ' && val[printable] <= '~')
-        ++printable;
-    bool recall = editing_has_saved && len == 0;
-    if (!recall && (len < 8 || len > 64 || printable != len ||
-        (len == 64 && strspn(val, "0123456789abcdefABCDEF") != len))) {
-        lv_label_set_text(pw_status, "Need 8-63 ASCII or 64 hex");
-        return;
-    }
-    if (!editing_entry || !child_pid || busy) {
-        lv_label_set_text(pw_status, "Wi-Fi busy, coba lagi");
-        return;
-    }
-    if (send_wifi_cmd(recall ? "recall" : "connect", editing_entry, val)) {
-        lv_label_set_text(status_lbl, "Connecting...");
-        close_pw_editor();
-    } else {
-        lv_label_set_text(pw_status, "Gagal kirim ke Wi-Fi");
-    }
-}
-
-static void on_pw_submit(lv_event_t *e)
-{
-    (void)e;
-    lv_event_send(pw_field, LV_EVENT_READY, NULL);
-}
-
-static void on_entry_click(lv_event_t *e)
-{
-    wifi_entry *entry = lv_event_get_user_data(e);
-    if (busy || !child_pid)
-        return;
-    if (strcmp(connected_bssid, entry->address) == 0) {
-        if (send_wifi_cmd("disconnect", entry, NULL))
-            lv_label_set_text(status_lbl, "Disconnecting...");
-    } else if (strcmp(entry->security, "Open") == 0) {
-        if (send_wifi_cmd("connect", entry, NULL))
-            lv_label_set_text(status_lbl, "Connecting...");
-    } else if (strcmp(entry->security, "WPA/WPA2") == 0) {
-        open_pw_editor(entry);
-    } else {
-        lv_label_set_text(status_lbl, "Unsupported security");
-    }
-}
-
-static bool valid_bssid(const char *addr)
-{
-    if (strlen(addr) != 17)
-        return false;
-    for (size_t i = 0; i < 17; ++i) {
-        if ((i % 3) == 2 ? addr[i] != ':' : !isxdigit((unsigned char)addr[i]))
-            return false;
-    }
-    return true;
-}
-
-static unsigned char decode_ssid_byte(const char **p)
-{
-    const char *cur = *p;
-    unsigned char v = (unsigned char)*cur++;
-    if (v == '\\' && *cur) {
-        v = (unsigned char)*cur++;
-        if (v == 'x' && isxdigit((unsigned char)cur[0]) && isxdigit((unsigned char)cur[1])) {
-            char hex[3] = {cur[0], cur[1], '\0'};
-            v = (unsigned char)strtoul(hex, NULL, 16);
-            cur += 2;
-        } else if (v == 'n') {
-            v = '\n';
-        } else if (v == 'r') {
-            v = '\r';
-        } else if (v == 't') {
-            v = '\t';
-        } else if (v == 'e') {
-            v = 0x1b;
-        }
-    }
-    *p = cur;
-    return v;
-}
-
-static void add_wifi_row(char *record)
-{
-    char *flags = strchr(record, '\t');
-    if (!flags || entry_count >= WIFI_MAX_ROWS)
-        return;
-    *flags++ = '\0';
-    char *name = strchr(flags, '\t');
-    if (!name || !valid_bssid(record) || !name[1])
-        return;
-    *name++ = '\0';
-
-    for (size_t i = 0; i < entry_count; ++i) {
-        if (strcmp(entries[i].address, record) == 0)
+    enum { NOT_TRIED, THERE, MISSED };
+    int near = number(said, "near=", NOT_TRIED), row = number(said, "row=", 0);
+    place last, now = {.mhz = number(said, "freq=", 0)};
+    bool known = last_place(&last);
+    if (near == THERE) {
+        if (!known || !last.missed)
             return;
-    }
-
-    wifi_entry *e = &entries[entry_count++];
-    snprintf(e->address, sizeof(e->address), "%s", record);
-    e->ssid_hex[0] = '\0';
-
-    size_t len = 0;
-    const char *enc = name;
-    while (*enc && len < 32) {
-        unsigned char b = decode_ssid_byte(&enc);
-        snprintf(e->ssid_hex + len * 2, 3, "%02x", (unsigned int)b);
-        e->name[len++] = (b < 32 || b == 127) ? '?' : (char)b;
-    }
-    e->name[len] = '\0';
-
-    if (strstr(flags, "PSK"))
-        e->security = "WPA/WPA2";
-    else if (strstr(flags, "[ESS]") && !strstr(flags, "WPA") && !strstr(flags, "RSN") && !strstr(flags, "WEP"))
-        e->security = "Open";
-    else
-        e->security = "Unsupported";
-
-    lv_obj_t *row = lv_btn_create(list_box);
-    lv_obj_set_size(row, lv_pct(100), 58);
-    lv_obj_set_style_bg_color(row, lv_color_hex(0x1F1F1F), 0);
-    lv_obj_set_style_radius(row, 12, 0);
-    lv_obj_set_style_shadow_width(row, 0, 0);
-    lv_obj_set_style_pad_all(row, 0, 0);
-    lv_obj_add_event_cb(row, on_entry_click, LV_EVENT_CLICKED, e);
-
-    lv_obj_t *ico = lv_label_create(row);
-    lv_label_set_text(ico, LV_SYMBOL_WIFI);
-    lv_obj_set_style_text_color(ico, lv_color_hex(0xE8E8E8), 0);
-    lv_obj_align(ico, LV_ALIGN_LEFT_MID, 14, 0);
-
-    lv_obj_t *lbl = lv_label_create(row);
-    lv_obj_set_size(lbl, 206, 24);
-    lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
-    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_20, 0);
-    lv_label_set_text(lbl, e->name);
-    lv_obj_set_pos(lbl, 40, 5);
-
-    e->subtitle = lv_label_create(row);
-    lv_obj_set_style_text_font(e->subtitle, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(e->subtitle, lv_color_hex(0xA8A8A8), 0);
-    lv_obj_set_pos(e->subtitle, 40, 32);
-    refresh_row_subtitle(e);
-}
-
-static void handle_wifi_line(void)
-{
-    char *payload = strchr(rx_line, '\t');
-    if (!payload || stopping)
+        now = last;
+        now.missed = 0;
+    } else if (!now.mhz) { /* it can't tell where it is now, at most that it isn't where it was */
+        if (near == MISSED)
+            forget_place();
         return;
-    *payload++ = '\0';
-
-    if (strcmp(rx_line, "READY") == 0) {
-        if (radio_screen && lv_scr_act() == radio_screen)
-            do_scan();
-        else
-            send_wifi_cmd("auto", NULL, NULL);
-    } else if (strcmp(rx_line, "ROW") == 0) {
-        if (list_box)
-            add_wifi_row(payload);
-    } else if (strcmp(rx_line, "LINK") == 0) {
-        snprintf(connected_bssid, sizeof(connected_bssid), "%s", payload);
-        ui_on_wifi_changed(connected_bssid[0] != '\0');
-        for (size_t i = 0; i < entry_count; ++i)
-            refresh_row_subtitle(&entries[i]);
-    } else if (strcmp(rx_line, "STATUS") == 0) {
-        if (!entry_count && strcmp(payload, "Select a network") == 0)
-            payload = "No Wi-Fi found";
-        if (status_lbl)
-            lv_label_set_text(status_lbl, payload);
-        ui_set_status(payload);
-    } else if (strcmp(rx_line, "DONE") == 0) {
-        set_busy(false);
-        for (size_t i = 0; i < entry_count; ++i)
-            refresh_row_subtitle(&entries[i]);
-        if (need_scan_after_done && child_pid && !stopping && radio_screen && lv_scr_act() == radio_screen) {
-            need_scan_after_done = false;
-            do_scan();
+    } else {
+        if (row < 1 || row > listed_count || !listed[row - 1][0] || number(said, "signal=", 0) < FAINT) {
+            forget_place();
+            return;
         }
-    }
-}
-
-static void read_channel(void)
-{
-    int fd = channel;
-    if (fd < 0)
-        return;
-    char buf[1024];
-    ssize_t n;
-    while (channel == fd && (n = recv(fd, buf, sizeof(buf), 0)) > 0) {
-        for (ssize_t i = 0; i < n; ++i) {
-            if (channel != fd)
+        now.name = hash_text(listed[row - 1]);
+        if (known && last.name == now.name && last.mhz == now.mhz) {
+            now.missed = near == MISSED && last.missed >= MISSES ? MISSES : last.missed + (near == MISSED || last.missed >= MISSES);
+            if (now.missed > MISSES_OVER || now.missed == last.missed)
                 return;
-            if (buf[i] == '\n') {
-                rx_line[rx_len] = '\0';
-                if (!rx_overflow)
-                    handle_wifi_line();
-                rx_len = 0;
-                rx_overflow = false;
-            } else if (rx_len < sizeof(rx_line) - 1) {
-                rx_line[rx_len++] = buf[i];
-            } else {
-                rx_overflow = true;
-            }
         }
     }
+    keep_place(&now);
 }
 
-static bool launch_radio(void)
+wifi_result wifi_up(atomic_bool *stop)
 {
-    child_pid = start_child("wifi.sh", NULL, &channel);
-    if (child_pid <= 0) {
-        child_pid = 0;
-        return false;
-    }
-    stopping = false;
-    timed_out = false;
-    rx_len = 0;
-    rx_overflow = false;
-    wifi_tx_len = 0;
-    return true;
+    if (ext_owner)
+        return ext_wlan_up() ? WIFI_OK : WIFI_FAILED;
+    if (!wifi_has_saved())
+        return WIFI_NO_NETWORK;
+    char out[256], why[120] = "";
+    wait_for_the_end();
+    is_up = true;
+    uint64_t from = now_ms();
+    int code = run("up", out, sizeof(out), 60000, stop), radio, joined, address;
+    bool there = code == 0, off = !there && stop && *stop;
+    ending = code < 0; /* cut off. Also what was on before begins anew then: it may have joined somewhere by now, and another one is wanted next */
+    const char *steps = strstr(out, "steps=");
+    if (!there && !off)
+        reason(why, sizeof(why), out);
+    else if (there && steps && sscanf(steps, "steps=%7d %7d %7d", &radio, &joined, &address) == 3)
+        snprintf(why, sizeof(why), ": radio %d, joined %d, address %d, signal %d%s", radio * 10, joined * 10, address * 10, number(out, "signal=", 0),
+                 (const char *const[]){"", ", where it was", ", not where it was"}[(unsigned int)number(out, "near=", 0) % 3]);
+    if (there)
+        remember(out);
+    else if (!strncmp(out, "address", 7)) /* not even everywhere */
+        forget_place();
+    guard_soon("wifi: %s %d ms%s", there ? "on in" : off ? "called off after" : "no connection after", (int)(now_ms() - from), why);
+    return there ? WIFI_OK : WIFI_FAILED;
 }
 
-static void enable_radio(void)
+void wifi_down(void)
 {
-    if (launch_radio()) {
-        lv_obj_add_state(toggle_btn, LV_STATE_CHECKED);
-        lv_label_set_text(status_lbl, "Starting Wi-Fi...");
-        set_busy(true);
-    } else {
-        lv_obj_clear_state(toggle_btn, LV_STATE_CHECKED);
-        lv_label_set_text(status_lbl, "Cannot start Wi-Fi");
-    }
-}
-
-static void on_toggle(lv_event_t *e)
-{
-    (void)e;
-    if (lv_obj_has_state(toggle_btn, LV_STATE_CHECKED)) {
-        if (!child_pid)
-            enable_radio();
-    } else {
-        stop_radio("Turning off...");
-    }
-}
-
-static void on_refresh(lv_event_t *e)
-{
-    (void)e;
-    if (child_pid && !busy)
-        do_scan();
-}
-
-static void on_back(lv_event_t *e)
-{
-    (void)e;
-    if (parent_screen)
-        lv_scr_load(parent_screen);
-}
-
-static void on_wifi_gesture(lv_event_t *e)
-{
-    (void)e;
-    lv_indev_t *indev = lv_indev_get_act();
-    if (indev && lv_indev_get_gesture_dir(indev) == LV_DIR_RIGHT && parent_screen)
-        lv_scr_load(parent_screen);
-}
-
-static lv_obj_t *make_btn(lv_obj_t *parent, const char *txt, lv_coord_t x, lv_coord_t y,
-                          lv_event_cb_t cb, lv_event_code_t code)
-{
-    lv_obj_t *btn = lv_btn_create(parent);
-    lv_obj_set_size(btn, 42, 40);
-    lv_obj_set_pos(btn, x, y);
-    lv_obj_set_style_pad_all(btn, 0, 0);
-    lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0x1F1F1F), 0);
-    lv_obj_set_style_border_width(btn, 0, 0);
-    lv_obj_set_style_shadow_width(btn, 0, 0);
-    lv_obj_t *lbl = lv_label_create(btn);
-    lv_label_set_text(lbl, txt);
-    lv_obj_center(lbl);
-    lv_obj_add_event_cb(btn, cb, code, NULL);
-    return btn;
-}
-
-static lv_obj_t *make_screen(void)
-{
-    lv_obj_t *scr = lv_obj_create(NULL);
-    lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_bg_color(scr, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_text_color(scr, lv_color_white(), 0);
-    return scr;
-}
-
-static lv_obj_t *make_header_row(lv_obj_t *parent, lv_coord_t y)
-{
-    lv_obj_t *row = lv_obj_create(parent);
-    lv_obj_remove_style_all(row);
-    lv_obj_set_pos(row, 0, y);
-    lv_obj_set_size(row, 360, 42);
-    lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(row, 4, 0);
-    return row;
-}
-
-static lv_obj_t *make_flat_icon_btn(lv_obj_t *parent, const char *txt, lv_event_cb_t cb)
-{
-    lv_obj_t *btn = make_btn(parent, txt, 0, 0, cb, LV_EVENT_CLICKED);
-    lv_obj_set_size(btn, 38, 38);
-    lv_obj_set_style_bg_opa(btn, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_bg_opa(btn, 40, LV_STATE_PRESSED);
-    lv_obj_set_style_bg_color(btn, lv_color_white(), LV_STATE_PRESSED);
-    return btn;
-}
-
-static void build_wifi_screens(void)
-{
-    radio_screen = make_screen();
-    lv_obj_clear_flag(radio_screen, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_add_event_cb(radio_screen, on_wifi_gesture, LV_EVENT_GESTURE, NULL);
-
-    lv_obj_t *hdr = make_header_row(radio_screen, 24);
-    make_flat_icon_btn(hdr, LV_SYMBOL_LEFT, on_back);
-    lv_obj_t *title = lv_label_create(hdr);
-    lv_label_set_text(title, "Wi-Fi");
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
-    refresh_btn = make_flat_icon_btn(hdr, LV_SYMBOL_REFRESH, on_refresh);
-    lv_obj_add_state(refresh_btn, LV_STATE_DISABLED);
-
-    status_lbl = lv_label_create(radio_screen);
-    lv_obj_set_width(status_lbl, 230);
-    lv_obj_set_style_text_align(status_lbl, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_color(status_lbl, lv_color_hex(0xA8A8A8), 0);
-    lv_obj_align(status_lbl, LV_ALIGN_TOP_MID, 0, 74);
-
-    spinner = lv_spinner_create(radio_screen, 900, 80);
-    lv_obj_set_size(spinner, 22, 22);
-    lv_obj_set_pos(spinner, 270, 72);
-    lv_obj_set_style_arc_color(spinner, lv_color_hex(0xE8E8E8), LV_PART_INDICATOR);
-    lv_obj_set_style_arc_width(spinner, 3, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(spinner, 3, LV_PART_INDICATOR);
-    lv_obj_add_flag(spinner, LV_OBJ_FLAG_HIDDEN);
-
-    list_box = lv_obj_create(radio_screen);
-    lv_obj_remove_style_all(list_box);
-    lv_obj_set_size(list_box, 270, 174);
-    lv_obj_set_pos(list_box, 45, 100);
-    lv_obj_set_flex_flow(list_box, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(list_box, 5, 0);
-    lv_obj_set_scroll_dir(list_box, LV_DIR_VER);
-
-    toggle_btn = make_btn(radio_screen, "Wi-Fi On", 106, 286, on_toggle, LV_EVENT_VALUE_CHANGED);
-    lv_obj_set_size(toggle_btn, 148, 40);
-    lv_obj_add_flag(toggle_btn, LV_OBJ_FLAG_CHECKABLE);
-    lv_obj_set_style_bg_color(toggle_btn, lv_color_hex(0xE8E8E8), LV_STATE_CHECKED);
-    lv_obj_set_style_text_color(toggle_btn, lv_color_hex(0x111111), LV_STATE_CHECKED);
-
-    pw_screen = make_screen();
-    lv_obj_t *pw_hdr = make_header_row(pw_screen, 18);
-    make_flat_icon_btn(pw_hdr, LV_SYMBOL_LEFT, on_pw_event);
-    pw_title = lv_label_create(pw_hdr);
-    lv_obj_set_width(pw_title, LV_SIZE_CONTENT);
-    lv_obj_set_style_max_width(pw_title, 180, 0);
-    lv_obj_set_style_text_font(pw_title, &lv_font_montserrat_20, 0);
-    lv_label_set_long_mode(pw_title, LV_LABEL_LONG_DOT);
-    lv_obj_set_style_text_align(pw_title, LV_TEXT_ALIGN_LEFT, 0);
-
-    pw_field = lv_textarea_create(pw_screen);
-    lv_obj_set_style_bg_color(pw_field, lv_color_hex(0x1F1F1F), 0);
-    lv_obj_set_style_border_color(pw_field, lv_color_hex(0xE8E8E8), 0);
-    lv_obj_set_style_text_color(pw_field, lv_color_white(), 0);
-    lv_obj_set_size(pw_field, 190, 40);
-    lv_obj_align(pw_field, LV_ALIGN_TOP_MID, -34, 64);
-    lv_textarea_set_one_line(pw_field, true);
-    lv_textarea_set_password_mode(pw_field, true);
-    lv_textarea_set_password_show_time(pw_field, 0);
-    lv_textarea_set_max_length(pw_field, 64);
-
-    pw_reveal = make_btn(pw_screen, "Show", 248, 64, on_toggle_mask, LV_EVENT_CLICKED);
-    lv_obj_set_size(pw_reveal, 62, 40);
-
-    pw_status = lv_label_create(pw_screen);
-    lv_label_set_text(pw_status, "");
-    lv_obj_set_width(pw_status, 280);
-    lv_obj_set_style_text_font(pw_status, &lv_font_montserrat_12, 0);
-    lv_obj_set_style_text_align(pw_status, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_color(pw_status, lv_color_hex(0xA8A8A8), 0);
-    lv_obj_align(pw_status, LV_ALIGN_TOP_MID, 0, 108);
-
-    pw_keyboard = lv_btnmatrix_create(pw_screen);
-    lv_obj_remove_style_all(pw_keyboard);
-    lv_obj_clear_flag(pw_keyboard, LV_OBJ_FLAG_CLICK_FOCUSABLE);
-    lv_obj_set_style_base_dir(pw_keyboard, LV_BASE_DIR_LTR, 0);
-    lv_obj_set_size(pw_keyboard, 316, 152);
-    lv_obj_align(pw_keyboard, LV_ALIGN_TOP_MID, 0, 126);
-    lv_obj_set_style_pad_gap(pw_keyboard, 3, LV_PART_MAIN);
-    lv_obj_set_style_text_font(pw_keyboard, &lv_font_montserrat_20, LV_PART_ITEMS);
-    lv_obj_set_style_text_color(pw_keyboard, lv_color_white(), LV_PART_ITEMS);
-    lv_obj_set_style_radius(pw_keyboard, 10, LV_PART_ITEMS);
-    lv_obj_set_style_bg_color(pw_keyboard, lv_color_white(), LV_PART_ITEMS);
-    lv_obj_set_style_bg_opa(pw_keyboard, 26, LV_PART_ITEMS);
-    lv_obj_set_style_bg_color(pw_keyboard, lv_color_hex(0xE8E8E8), LV_PART_ITEMS | LV_STATE_PRESSED);
-    lv_obj_set_style_text_color(pw_keyboard, lv_color_black(), LV_PART_ITEMS | LV_STATE_PRESSED);
-    lv_obj_set_style_bg_opa(pw_keyboard, LV_OPA_COVER, LV_PART_ITEMS | LV_STATE_PRESSED);
-    set_pw_kb_mode(0);
-    lv_obj_add_event_cb(pw_keyboard, on_pw_kb_event, LV_EVENT_VALUE_CHANGED, NULL);
-
-    pw_forget = make_btn(pw_screen, "Forget", 77, 285, on_forget, LV_EVENT_CLICKED);
-    lv_obj_set_size(pw_forget, 92, 40);
-    pw_submit = make_btn(pw_screen, "Connect", 0, 0, on_pw_submit, LV_EVENT_CLICKED);
-    lv_obj_set_size(pw_submit, 154, 40);
-    lv_obj_set_style_bg_color(pw_submit, lv_color_hex(0xE8E8E8), 0);
-    lv_obj_set_style_text_color(pw_submit, lv_color_hex(0x111111), 0);
-    lv_obj_add_event_cb(pw_field, on_pw_event, LV_EVENT_READY, NULL);
-}
-
-void wifi_poll(void)
-{
-    if (!child_pid)
+    if (ext_owner)
         return;
-    wifi_flush_tx();
-    read_channel();
-    uint32_t elapsed = app_now_ms() - op_started_ms;
-    if (stopping && elapsed >= WIFI_STOP_MS) {
-        kill(-child_pid, SIGKILL);
-    } else if (!stopping && busy && elapsed >= WIFI_TIMEOUT_MS) {
-        timed_out = true;
-        stop_radio("Wi-Fi timed out");
+    char out[64];
+    if (http_unanswered()) /* perhaps another network has the better way out */
+        forget_place();
+    if (is_up) {
+        run("down", out, sizeof(out), 8000, NULL);
+        guard_soon("wifi: off");
     }
-
-    pid_t done = waitpid(child_pid, NULL, WNOHANG);
-    if (!done || (done < 0 && errno == EINTR))
-        return;
-
-    read_channel();
-    if (channel >= 0) {
-        close(channel);
-        channel = -1;
-    }
-    child_pid = 0;
-    wifi_tx_len = 0;
-    if (editing_entry && lv_scr_act() == pw_screen)
-        close_pw_editor();
-    connected_bssid[0] = '\0';
-    ui_on_wifi_changed(false);
-    clear_rows();
-    set_busy(false);
-    if (toggle_btn)
-        lv_obj_clear_state(toggle_btn, LV_STATE_CHECKED | LV_STATE_DISABLED);
-    if (refresh_btn)
-        lv_obj_add_state(refresh_btn, LV_STATE_DISABLED);
-    if (stopping && !timed_out && status_lbl)
-        lv_label_set_text(status_lbl, "Off");
-}
-
-bool wifi_is_connected(void)
-{
-    return child_pid > 0 && !stopping && connected_bssid[0] != '\0';
-}
-
-void wifi_auto_start(void)
-{
-    if (child_pid)
-        return;
-    if (launch_radio()) {
-        set_busy(true);
-        ui_set_status("Connecting saved Wi-Fi...");
-    }
-}
-
-void wifi_open(lv_obj_t *parent)
-{
-    if (!radio_screen)
-        build_wifi_screens();
-    parent_screen = parent;
-    if (child_pid) {
-        lv_obj_add_state(toggle_btn, LV_STATE_CHECKED);
-        if (!busy && !stopping)
-            lv_obj_clear_state(refresh_btn, LV_STATE_DISABLED);
-    }
-    lv_scr_load(radio_screen);
-    if (!child_pid) {
-        need_scan_after_done = false;
-        enable_radio();
-    } else if (!busy) {
-        need_scan_after_done = false;
-        do_scan();
-    } else {
-        /* Auto-connect or previous op still running: show status and auto-scan right when it finishes */
-        need_scan_after_done = (entry_count == 0);
-        if (status_lbl && (!connected_bssid[0]))
-            lv_label_set_text(status_lbl, "Connecting saved Wi-Fi...");
-    }
-}
-
-void wifi_close(void)
-{
-    stop_radio("Turning off...");
-    while (child_pid) {
-        wifi_poll();
-        usleep(10000);
-    }
+    is_up = ending = false;
 }

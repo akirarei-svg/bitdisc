@@ -1,738 +1,690 @@
-#define MAKE_NEW_FIIO_DECODER
-#include "fiio_decoder.h"
-#include "app.h"
-#include "audio_out.h"
+#include "player.h"
 
-#include <dlfcn.h>
 #include <errno.h>
-#include <limits.h>
+#include <math.h>
 #include <pthread.h>
-#include <stdarg.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
-#ifndef FIIO_DECODER_PATH
-#define FIIO_DECODER_PATH "/usr/lib/libfiio_decoder.so"
+#include "audio_out.h"
+#include "decoder.h"
+#include "eq.h"
+#include "guard.h"
+#include "rate.h"
+#include "util.h"
+
+#define BLOCK 2048
+#ifndef SLEEP_AFTER_MS
+#define SLEEP_AFTER_MS 20000
 #endif
 
-#define PCM_CHANNELS 2U
-#define BLOCK_FRAMES 512U
-#define DECODE_EOF (-1)
+static pthread_t thread;
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wake;
+static bool running;
+static void (*notify)(void);
 
-typedef struct {
-    void *library;
-    __typeof__(wzInitAllFileHandle) *init;
-    __typeof__(WzCloseAllFileHandle) *shutdown;
-    __typeof__(GetAudioMediaInfo) *info;
-    __typeof__(AudioCodecOpen) *open;
-    __typeof__(AudioCodecRead) *read;
-    __typeof__(AudioCodecSeek) *seek;
-    __typeof__(AudioCodecClose) *close;
-} decoder_api;
+/* Requests from the UI, newest wins. */
+static struct {
+    bool quit, play, seek, pause_set, paused;
+    char path[1024];
+    int32_t position_ms;
+    unsigned int serial;
+} ask;
+static char next_path[1024];
+static bool next_told; /* since the decoder left the last song */
 
-static disc_hw_audio *hw_audio;
-static pthread_mutex_t dac_lock = PTHREAD_MUTEX_INITIALIZER;
+/* What the UI sees. The position is stamped so it can be carried forward between updates. */
+static player_status seen;
+static uint64_t seen_at;
+static int32_t seen_limit_ms;
 
-static pthread_mutex_t cmd_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t cmd_cond = PTHREAD_COND_INITIALIZER;
-static pthread_t worker;
-static bool worker_started;
-static bool quit_requested;
-static uint32_t pending_gen;
-static char pending_path[256];
-static int pending_fallback_sec;
-static bool has_pending_play;
+/* Owned by the player thread. */
+static struct {
+    bool open;
+    bool remade, narrow;  /* a DSD song: whether it was opened with the lower rate */
+    ao_kind way;          /* and for which way out */
+    char follows[1024];   /* the song it was told comes next */
+    unsigned int rate, out_rate, step; /* step: whole-number upsampling for unusual rates */
+    bool fitted;                       /* or it is changed to the only rate the headphones take */
+    int64_t base, written;             /* frames at out_rate */
+    float gain;
+    int32_t last[2];
+    int32_t *recent; /* what is still in the output buffer, to play again after a pause */
+    unsigned int recent_size, recent_at, replay;
+    bool done;
+    /* The next song is being sent while the end of the one before is still waiting to be heard. */
+    bool crossing;
+    int32_t old_ms; /* where the one before ends */
+    char old_path[1024];
+    player_status fresh; /* what to say about the new one from its first sound on */
+} song;
 
-static atomic_bool stop_requested;
-static atomic_bool pause_requested;
-static atomic_int seek_requested_ms = -1;
-static atomic_bool seek_in_progress = false;
-static atomic_int current_state = PLAYER_IDLE;
-static atomic_uint current_volume = 65;
-static atomic_uint current_elapsed_ms = 0;
-static atomic_uint current_duration_ms = 0;
-static atomic_int current_rate = 48000;
-static pthread_mutex_t err_lock = PTHREAD_MUTEX_INITIALIZER;
-static char last_player_err[64] = "DAC error";
+static bool learned; /* only now is it known how fast it goes out, and a page may be about that */
 
-static void set_player_error(const char *ui_msg, const char *log_fmt, ...)
+static void publish(player_state state, bool with_position)
 {
-    if (ui_msg && ui_msg[0]) {
-        pthread_mutex_lock(&err_lock);
-        snprintf(last_player_err, sizeof(last_player_err), "%s", ui_msg);
-        pthread_mutex_unlock(&err_lock);
-    }
-    if (log_fmt && log_fmt[0]) {
-        FILE *fp = fopen("/tmp/sdcard/bitdisc.log", "a");
-        if (fp) {
-            time_t now = time(NULL);
-            struct tm *tm = localtime(&now);
-            if (tm)
-                fprintf(fp, "[%02d:%02d:%02d] [player] ", tm->tm_hour, tm->tm_min, tm->tm_sec);
-            else
-                fprintf(fp, "[player] ");
-            va_list ap;
-            va_start(ap, log_fmt);
-            vfprintf(fp, log_fmt, ap);
-            va_end(ap);
-            fputc('\n', fp);
-            fclose(fp);
-        }
-    }
-}
-
-static unsigned int volume_to_attenuation(unsigned int percent)
-{
-    if (percent > 100U)
-        percent = 100U;
-    if (percent == 0U)
-        return 255U;
-    return 200U - (percent * 180U) / 100U;
-}
-
-static int apply_volume_locked(unsigned int percent)
-{
-    if (!hw_audio)
-        return -ENODEV;
-    if (percent == 0U) {
-        int rc = disc_hw_audio_set_attenuation(hw_audio, 255U, 255U);
-        if (rc == 0)
-            rc = disc_hw_audio_set_mute(hw_audio, 1);
-        return rc;
-    }
-    unsigned int att = volume_to_attenuation(percent);
-    int rc = disc_hw_audio_set_attenuation(hw_audio, att, att);
-    if (rc == 0)
-        rc = disc_hw_audio_set_mute(hw_audio, 0);
-    return rc;
-}
-
-static bool load_decoder(decoder_api *decoder)
-{
-    decoder->library = dlopen(FIIO_DECODER_PATH, RTLD_NOW | RTLD_LOCAL);
-    if (!decoder->library) {
-        fprintf(stderr, "Load FiiO decoder failed: %s\n", dlerror());
-        return false;
-    }
-    decoder->init = dlsym(decoder->library, "wzInitAllFileHandle");
-    decoder->shutdown = dlsym(decoder->library, "WzCloseAllFileHandle");
-    decoder->info = dlsym(decoder->library, "GetAudioMediaInfo");
-    decoder->open = dlsym(decoder->library, "AudioCodecOpen");
-    decoder->read = dlsym(decoder->library, "AudioCodecRead");
-    decoder->seek = dlsym(decoder->library, "AudioCodecSeek");
-    decoder->close = dlsym(decoder->library, "AudioCodecClose");
-    return decoder->init && decoder->shutdown && decoder->info &&
-           decoder->open && decoder->read && decoder->close;
-}
-
-static void free_media_info(struct MediaInfo *info)
-{
-    if (!info)
+    pthread_mutex_lock(&lock);
+    if (ask.play || (ask.seek && state == PLAYER_BAD_AUDIO)) { /* a newer song was asked for, or the sound was sent another way: news about the old one is void */
+        pthread_mutex_unlock(&lock);
         return;
-    free(info->title);
-    free(info->artist);
-    free(info->album);
-    free(info->style);
-    free(info->album_artist);
-    free(info->data);
-    free(info->disc);
-    free(info->track);
-    free(info->lrc);
-    free(info->cue_sheet);
-    free(info);
-}
-
-static off_t file_size_of(const char *path)
-{
-    struct stat st;
-    if (stat(path, &st) == 0)
-        return st.st_size;
-    return -1;
-}
-
-static bool is_downloading(const char *path)
-{
-    char marker[300];
-    snprintf(marker, sizeof(marker), "%s.downloading", path);
-    return access(marker, F_OK) == 0;
-}
-
-static uint64_t monotonic_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
-}
-
-static void unmute_dac_locked(void)
-{
-    if (hw_audio && atomic_load(&current_volume) > 0U)
-        (void)disc_hw_audio_set_mute(hw_audio, 0);
-}
-
-static void mute_dac(void)
-{
-    pthread_mutex_lock(&dac_lock);
-    if (hw_audio)
-        (void)disc_hw_audio_set_mute(hw_audio, 1);
-    pthread_mutex_unlock(&dac_lock);
-}
-
-static void setup_dac_rate_and_unmute(int rate, bool force_rate)
-{
-    pthread_mutex_lock(&dac_lock);
-    if (hw_audio) {
-        if (force_rate)
-            (void)disc_hw_audio_set_rate(hw_audio, (unsigned int)rate);
-        (void)apply_volume_locked(atomic_load(&current_volume));
     }
-    pthread_mutex_unlock(&dac_lock);
-}
-
-static player_state_t stream_track(const decoder_api *decoder, int handle,
-                                   const char *path, off_t opened_size,
-                                   audio_out *output, unsigned int rate,
-                                   uint64_t *frames_io, bool *hit_eof_io,
-                                   int *reopen_seek_ms_io)
-{
-    int32_t samples[BLOCK_FRAMES * PCM_CHANNELS];
-    unsigned int empty_reads = 0;
-    uint64_t frames_played = *frames_io;
-    bool wrote_audio = frames_played > 0;
-    *hit_eof_io = false;
-    *reopen_seek_ms_io = -1;
-
-    uint64_t pace_start_wall = monotonic_ms();
-    uint64_t pace_frames = 0;
-    int unpaced_recoveries = 0;
-    bool was_paused = false;
-    while (!atomic_load(&stop_requested)) {
-        int seek_ms = atomic_exchange(&seek_requested_ms, -1);
-        if (seek_ms >= 0 && decoder->seek) {
-            atomic_store(&seek_in_progress, true);
-            off_t cur_size = file_size_of(path);
-            if (cur_size > opened_size) {
-                /* File grew since open (progressive download): reopen so seek sees full range */
-                mute_dac();
-                audio_out_flush(output);
-                *frames_io = frames_played;
-                *reopen_seek_ms_io = seek_ms;
-                return PLAYER_IDLE;
-            }
-            if (decoder->seek(handle, (double)seek_ms) >= 0) {
-                mute_dac();
-                audio_out_flush(output);
-                if (!atomic_load(&pause_requested))
-                    setup_dac_rate_and_unmute((int)rate, false);
-                frames_played = ((uint64_t)seek_ms * (uint64_t)rate + 999ULL) / 1000ULL;
-                pace_start_wall = monotonic_ms();
-                pace_frames = 0;
-                atomic_store(&current_elapsed_ms, (uint32_t)seek_ms);
-                atomic_store(&seek_in_progress, false);
-            } else {
-                /* Fallback: reopen fresh handle and retry seek (handles backward seek / growing file) */
-                mute_dac();
-                audio_out_flush(output);
-                *frames_io = frames_played;
-                *reopen_seek_ms_io = seek_ms;
-                return PLAYER_IDLE;
-            }
-        }
-        if (atomic_load(&pause_requested)) {
-            if (!was_paused) {
-                mute_dac();
-                audio_out_pause(output);
-                was_paused = true;
-            }
-            atomic_store(&current_state, PLAYER_PAUSED);
-            usleep(10000);
-            continue;
-        }
-        if (was_paused) {
-            audio_out_flush(output);
-            setup_dac_rate_and_unmute((int)rate, true);
-            was_paused = false;
-            pace_start_wall = monotonic_ms();
-            pace_frames = 0;
-            atomic_store(&current_state, PLAYER_PLAYING);
-        }
-
-        int bytes = decoder->read(handle, (char *)samples, (int)sizeof(samples));
-        if (bytes == 0 && ++empty_reads <= 25) {
-            usleep(5000);
-            continue;
-        }
-        if (bytes == DECODE_EOF && wrote_audio) {
-            *frames_io = frames_played;
-            *hit_eof_io = true;
-            return PLAYER_FINISHED;
-        }
-
-        const int frame_bytes = (int)(PCM_CHANNELS * sizeof(samples[0]));
-        if (bytes <= 0 || bytes > (int)sizeof(samples) || (bytes % frame_bytes) != 0) {
-            /* If decoder lost handle state after pause/seek or stream is still growing, reopen cleanly. */
-            if (wrote_audio && decoder->seek) {
-                *frames_io = frames_played;
-                *reopen_seek_ms_io = (int)((frames_played * 1000ULL) / (uint64_t)rate);
-                return PLAYER_IDLE;
-            }
-            if (!wrote_audio && is_downloading(path)) {
-                *frames_io = 0;
-                *reopen_seek_ms_io = 0;
-                return PLAYER_IDLE;
-            }
-            set_player_error("Decoder error", "read failed bytes=%d path=%s size=%lld dl=%d",
-                             bytes, path, (long long)file_size_of(path), is_downloading(path) ? 1 : 0);
-            *frames_io = frames_played;
-            return PLAYER_ERROR;
-        }
-
-        unsigned int frames = (unsigned int)(bytes / frame_bytes);
-        if (audio_out_write(output, samples, frames) != 0) {
-            set_player_error("DAC error", "audio_out_write failed rate=%u path=%s", rate, path);
-            *frames_io = frames_played;
-            return PLAYER_ERROR;
-        }
-
-        frames_played += frames;
-        pace_frames += frames;
-        /* Detect silent unpaced PCM swallow (tinyalsa returning 0 without DMA blocking) */
-        if (rate > 0 && pace_frames >= (uint64_t)rate) {
-            uint64_t wall_ms = monotonic_ms() - pace_start_wall;
-            if (wall_ms < 250ULL) {
-                if (++unpaced_recoveries <= 2) {
-                    set_player_error(NULL, "unpaced PCM detected (%llu frames in %llums), reopening rate=%u",
-                                     (unsigned long long)pace_frames, (unsigned long long)wall_ms, rate);
-                    mute_dac();
-                    audio_out_flush(output);
-                    setup_dac_rate_and_unmute((int)rate, true);
-                    pace_start_wall = monotonic_ms();
-                    pace_frames = 0;
-                } else {
-                    set_player_error("DAC error", "unpaced PCM persisted rate=%u path=%s", rate, path);
-                    *frames_io = frames_played;
-                    return PLAYER_ERROR;
-                }
-            } else {
-                pace_start_wall = monotonic_ms();
-                pace_frames = 0;
-                unpaced_recoveries = 0;
-            }
-        }
-        if (rate > 0)
-            atomic_store(&current_elapsed_ms, (uint32_t)((frames_played * 1000ULL) / rate));
-        atomic_store(&current_state, PLAYER_PLAYING);
-        wrote_audio = true;
-        empty_reads = 0;
-    }
-    *frames_io = frames_played;
-    return PLAYER_IDLE;
-}
-
-static player_state_t play_track(const decoder_api *decoder, char *path, int fallback_sec, int *last_dac_rate)
-{
-    struct MediaInfo *info = NULL;
-    int info_rc = decoder->info(path, &info);
-    if ((info_rc <= 0 || !info || info->sampleRate <= 0) && is_downloading(path)) {
-        for (int w = 0; w < 20 && !atomic_load(&stop_requested); ++w) {
-            if (info) {
-                free_media_info(info);
-                info = NULL;
-            }
-            usleep(100000);
-            info_rc = decoder->info(path, &info);
-            if (info_rc > 0 && info && info->sampleRate > 0)
-                break;
-            if (!is_downloading(path))
-                break;
-        }
-    }
-    int rate = (info_rc > 0 && info && info->sampleRate > 0) ? info->sampleRate : 44100;
-    int channels = (info_rc > 0 && info && info->channels > 0) ? info->channels : 2;
-    int info_dur = (info_rc > 0 && info && info->duration > 0) ? info->duration : 0;
-    free_media_info(info);
-
-    int duration_sec = info_dur;
-    if (is_downloading(path) && fallback_sec > 0) {
-        duration_sec = fallback_sec;
-    } else if (duration_sec <= 0) {
-        duration_sec = fallback_sec;
-    } else if (fallback_sec > 0) {
-        int diff = duration_sec - fallback_sec;
-        if (diff < 0)
-            diff = -diff;
-        /* Avoid bogus VBR MP3 / partial MP4 header durations (e.g. 3:34 on a 10:13 song). */
-        if (diff > 15)
-            duration_sec = fallback_sec;
-    }
-
-    if (channels != 1 && channels != 2) {
-        set_player_error("Format tidak didukung", "bad channels=%d path=%s info_rc=%d", channels, path, info_rc);
-        return PLAYER_ERROR;
-    }
-
-    atomic_store(&current_rate, rate);
-    atomic_store(&current_elapsed_ms, 0U);
-    atomic_store(&current_duration_ms, duration_sec > 0 ? (uint32_t)duration_sec * 1000U : 0U);
-
-    audio_out *output = NULL;
-    int rc = 0;
-    pthread_mutex_lock(&dac_lock);
-    if (hw_audio) {
-        (void)disc_hw_audio_set_mute(hw_audio, 1);
-        rc = disc_hw_audio_set_rate(hw_audio, (unsigned int)rate);
-        if (rc == 0)
-            rc = apply_volume_locked(atomic_load(&current_volume));
-    } else {
-        rc = -ENODEV;
-    }
-    pthread_mutex_unlock(&dac_lock);
-    if (rc == 0) {
-        *last_dac_rate = rate;
-    } else {
-        set_player_error("DAC error", "set_rate %d failed: %s", rate, strerror(-rc));
-        return PLAYER_ERROR;
-    }
-    output = audio_out_open((unsigned int)rate);
-    if (!output) {
-        *last_dac_rate = -1;
-        set_player_error("DAC error", "audio_out_open failed rate=%d", rate);
-        return PLAYER_ERROR;
-    }
-    pthread_mutex_lock(&dac_lock);
-    unmute_dac_locked();
-    pthread_mutex_unlock(&dac_lock);
-
-    uint64_t frames_played = 0;
-    player_state_t final_state = PLAYER_IDLE;
-    int pending_seek_ms = -1;
-    int eof_reopens = 0;
-    int open_retries = 0;
-    int zero_reopens = 0;
-    int read_reopens = 0;
-    uint64_t prev_reopen_frames = 0;
-    off_t prev_reopen_size = -1;
-    bool need_unmute = false;
-
-    while (!atomic_load(&stop_requested)) {
-        off_t opened_size = file_size_of(path);
-        int handle = decoder->open(path, NULL, NULL, 0);
-        if (handle < 0) {
-            if (is_downloading(path) && open_retries++ < 15) {
-                usleep(150000);
-                continue;
-            }
-            set_player_error("Decoder error", "decoder open failed handle=%d path=%s size=%lld dl=%d",
-                             handle, path, (long long)opened_size, is_downloading(path) ? 1 : 0);
-            final_state = PLAYER_ERROR;
-            break;
-        }
-        open_retries = 0;
-        if (pending_seek_ms >= 0) {
-            int target_ms = pending_seek_ms;
-            pending_seek_ms = -1;
-            if (target_ms == 0) {
-                frames_played = 0;
-                atomic_store(&current_elapsed_ms, 0U);
-            } else if (decoder->seek && decoder->seek(handle, (double)target_ms) >= 0) {
-                frames_played = ((uint64_t)target_ms * (uint64_t)rate + 999ULL) / 1000ULL;
-                atomic_store(&current_elapsed_ms, (uint32_t)target_ms);
-            } else if (frames_played > 0 && decoder->seek) {
-                /* Target not downloaded yet or unsupported: resume from previous position */
-                double pos_ms = (double)((frames_played * 1000ULL) / (uint64_t)rate);
-                (void)decoder->seek(handle, pos_ms);
-            }
-            atomic_store(&seek_in_progress, false);
-        } else if (frames_played > 0 && decoder->seek) {
-            double pos_ms = (double)((frames_played * 1000ULL) / (uint64_t)rate);
-            if (decoder->seek(handle, pos_ms) < 0) {
-                decoder->close(handle);
-                if (audio_out_drain(output) != 0)
-                    audio_out_flush(output);
-                final_state = PLAYER_FINISHED;
-                break;
-            }
-        }
-
-        if (need_unmute && !atomic_load(&pause_requested)) {
-            setup_dac_rate_and_unmute((int)rate, false);
-            need_unmute = false;
-        }
-
-        bool hit_eof = false;
-        int reopen_seek_ms = -1;
-        uint64_t before_frames = frames_played;
-        final_state = stream_track(decoder, handle, path, opened_size, output,
-                                   (unsigned int)rate, &frames_played, &hit_eof,
-                                   &reopen_seek_ms);
-        decoder->close(handle);
-
-        if (reopen_seek_ms >= 0 && !atomic_load(&stop_requested)) {
-            off_t now_sz = file_size_of(path);
-            bool made_progress = (frames_played > before_frames) || (frames_played > prev_reopen_frames) ||
-                                 (prev_reopen_size >= 0 && now_sz > prev_reopen_size);
-            if (made_progress) {
-                read_reopens = 0;
-            } else if (++read_reopens > 6 && !is_downloading(path)) {
-                set_player_error("Decoder error", "mid-track read failed after retries path=%s size=%lld",
-                                 path, (long long)now_sz);
-                final_state = PLAYER_ERROR;
-                break;
-            }
-            prev_reopen_frames = frames_played;
-            prev_reopen_size = now_sz;
-
-            if (reopen_seek_ms == 0 && frames_played == 0) {
-                if (++zero_reopens > 12) {
-                    set_player_error("Decoder error", "stream unreadable after retries path=%s size=%lld",
-                                     path, (long long)now_sz);
-                    final_state = PLAYER_ERROR;
-                    break;
-                }
-            } else {
-                zero_reopens = 0;
-            }
-            pending_seek_ms = reopen_seek_ms;
-            need_unmute = true;
-            /* If still downloading and file hasn't grown yet, wait briefly before reopening */
-            if (is_downloading(path) && now_sz <= opened_size) {
-                for (int w = 0; w < 30 && !atomic_load(&stop_requested); ++w) {
-                    usleep(50000);
-                    if (file_size_of(path) > opened_size + 32768 || !is_downloading(path))
-                        break;
-                }
-            }
-            continue;
-        }
-
-        if (!hit_eof || atomic_load(&stop_requested))
-            break;
-
-        /* Progressive streaming continuation: if the file was still growing when opened,
-         * wait briefly for more data and reopen+seek seamlessly to continue playing. */
-        bool downloading = is_downloading(path);
-        off_t now_size = file_size_of(path);
-        if (downloading && now_size <= opened_size) {
-            for (int w = 0; w < 80 && !atomic_load(&stop_requested); ++w) {
-                usleep(50000);
-                now_size = file_size_of(path);
-                downloading = is_downloading(path);
-                if (now_size > opened_size + 32768 || !downloading)
-                    break;
-            }
-        }
-        if (now_size > opened_size && decoder->seek && !atomic_load(&stop_requested) && ++eof_reopens < 36) {
-            continue;
-        }
-        if (audio_out_drain(output) != 0)
-            audio_out_flush(output);
-        break;
-    }
-
-    atomic_store(&seek_in_progress, false);
-    mute_dac();
-    audio_out_close(output);
-    return final_state;
-}
-
-static void *player_loop(void *arg)
-{
-    (void)arg;
-    decoder_api decoder = {0};
-    bool decoder_ok = load_decoder(&decoder);
-    if (decoder_ok)
-        decoder.init();
-
-    int last_dac_rate = 48000;
-    uint32_t handled_gen = 0;
-
-    for (;;) {
-        char path[256];
-        int fallback_sec = 0;
-        uint32_t my_gen = 0;
-
-        pthread_mutex_lock(&cmd_lock);
-        while (!quit_requested && !has_pending_play)
-            pthread_cond_wait(&cmd_cond, &cmd_lock);
-        if (quit_requested) {
-            pthread_mutex_unlock(&cmd_lock);
-            break;
-        }
-        snprintf(path, sizeof(path), "%s", pending_path);
-        fallback_sec = pending_fallback_sec;
-        my_gen = pending_gen;
-        has_pending_play = false;
-        atomic_store(&stop_requested, false);
-        atomic_store(&seek_requested_ms, -1);
-        pthread_mutex_unlock(&cmd_lock);
-
-        handled_gen = my_gen;
-        player_state_t res;
-        if (decoder_ok) {
-            res = play_track(&decoder, path, fallback_sec, &last_dac_rate);
+    bool changed = seen.state != state || learned;
+    learned = false;
+    seen.state = state;
+    if (with_position && song.out_rate && !ask.seek) {
+        int64_t end = song.base + song.written, heard = end - ao_delay() - song.replay;
+        if (song.crossing && heard < 0) {
+            int32_t at = song.old_ms + (int32_t)(heard * 1000 / song.out_rate);
+            seen.position_ms = at > 0 ? at : 0;
+            seen_limit_ms = song.old_ms;
         } else {
-            set_player_error("Decoder error", "audio decoder library failed to load");
-            res = PLAYER_ERROR;
+            if (song.crossing) {
+                song.crossing = false;
+                seen.duration_ms = song.fresh.duration_ms;
+                seen.raised = song.fresh.raised;
+                seen.fitted = song.fresh.fitted;
+                seen.gain_db = song.fresh.gain_db;
+                seen.song = song.fresh.song;
+                ++seen.turns;
+                changed = true;
+            }
+            seen.position_ms = heard < 0 ? 0 : (int32_t)(heard * 1000 / song.out_rate);
+            /* Until the first sound the place waits as well: ahead of it, it would only have to go back. */
+            seen_limit_ms = heard < 0 || !ao_begun() ? seen.position_ms : (int32_t)(end * 1000 / song.out_rate);
         }
-
-        pthread_mutex_lock(&cmd_lock);
-        bool superseded = (pending_gen != handled_gen) || has_pending_play || quit_requested;
-        pthread_mutex_unlock(&cmd_lock);
-        if (!superseded)
-            atomic_store(&current_state, atomic_load(&stop_requested) ? PLAYER_IDLE : res);
+        seen_at = now_ms();
     }
-
-    if (decoder_ok)
-        decoder.shutdown();
-    if (decoder.library)
-        dlclose(decoder.library);
-    return NULL;
+    pthread_mutex_unlock(&lock);
+    if (changed && notify)
+        notify();
 }
 
-bool player_init(disc_hw_audio *hw, unsigned int initial_volume)
+static void close_song(void)
 {
-    pthread_mutex_lock(&dac_lock);
-    hw_audio = hw;
-    if (initial_volume > 100U)
-        initial_volume = 100U;
-    atomic_store(&current_volume, initial_volume);
-    int rc = apply_volume_locked(initial_volume);
-    pthread_mutex_unlock(&dac_lock);
-
-    pthread_mutex_lock(&cmd_lock);
-    quit_requested = false;
-    has_pending_play = false;
-    if (!worker_started && pthread_create(&worker, NULL, player_loop, NULL) == 0)
-        worker_started = true;
-    pthread_mutex_unlock(&cmd_lock);
-
-    return rc == 0 && worker_started;
+    decoder_close();
+    song.open = false;
+    song.crossing = false;
+    song.replay = 0;
 }
 
-void player_shutdown(void)
+static unsigned int output_rate(unsigned int rate)
 {
-    pthread_mutex_lock(&cmd_lock);
-    quit_requested = true;
-    has_pending_play = false;
-    atomic_store(&stop_requested, true);
-    atomic_store(&pause_requested, false);
-    pthread_cond_signal(&cmd_cond);
-    bool joined = worker_started;
-    worker_started = false;
-    pthread_mutex_unlock(&cmd_lock);
-
-    if (joined)
-        pthread_join(worker, NULL);
-
-    pthread_mutex_lock(&dac_lock);
-    hw_audio = NULL;
-    pthread_mutex_unlock(&dac_lock);
-    atomic_store(&current_state, PLAYER_IDLE);
-}
-
-int player_play_file(const char *path, int fallback_duration_sec)
-{
-    if (!path || !path[0])
-        return -EINVAL;
-
-    pthread_mutex_lock(&cmd_lock);
-    snprintf(pending_path, sizeof(pending_path), "%s", path);
-    pending_fallback_sec = fallback_duration_sec;
-    pending_gen++;
-    has_pending_play = true;
-    atomic_store(&stop_requested, true);
-    atomic_store(&pause_requested, false);
-    atomic_store(&seek_requested_ms, -1);
-    atomic_store(&seek_in_progress, false);
-    atomic_store(&current_elapsed_ms, 0U);
-    atomic_store(&current_duration_ms, 0U);
-    atomic_store(&current_state, PLAYER_LOADING);
-    pthread_cond_signal(&cmd_cond);
-    pthread_mutex_unlock(&cmd_lock);
+    static const unsigned int good[] = {44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000};
+    for (size_t i = 0; i < ARRAY_LEN(good); ++i)
+        if (rate && good[i] % rate == 0)
+            return good[i];
     return 0;
 }
 
-void player_toggle_pause(void)
+static int32_t with_gain(int64_t v)
 {
-    player_state_t st = (player_state_t)atomic_load(&current_state);
-    if (st == PLAYER_PLAYING || st == PLAYER_LOADING) {
-        atomic_store(&pause_requested, !atomic_load(&pause_requested));
-    } else if (st == PLAYER_PAUSED) {
-        atomic_store(&pause_requested, false);
+    if (song.gain == 1.0f)
+        return (int32_t)v;
+    double g = (double)v * song.gain;
+    return g > INT32_MAX ? INT32_MAX : g < INT32_MIN ? INT32_MIN : (int32_t)g;
+}
+
+/* Reads and prepares one block at the output rate. >0 frames, 0 nothing yet, -1 end. */
+static int next_block(int32_t *out)
+{
+    static int32_t in[BLOCK * 2];
+    int n = 0, made = 0;
+    while (song.fitted && !made) { /* the first frames only show what is around those that come out later */
+        n = decoder_read(in, rate_room(BLOCK));
+        if (n <= 0)
+            return n;
+        for (int i = 0; i < n * 2; ++i)
+            in[i] = with_gain(in[i]);
+        made = rate_run(in, n, out);
+    }
+    if (!song.fitted) {
+        n = decoder_read(in, BLOCK / (int)song.step);
+        if (n <= 0)
+            return n;
+        int32_t *o = out;
+        for (int i = 0; i < n; ++i) {
+            for (unsigned int k = 1; k <= song.step; ++k)
+                for (int c = 0; c < 2; ++c)
+                    *o++ = with_gain(song.last[c] + ((int64_t)in[i * 2 + c] - song.last[c]) * k / song.step);
+            song.last[0] = in[i * 2];
+            song.last[1] = in[i * 2 + 1];
+        }
+        made = n * (int)song.step;
+    }
+    eq_run(out, (unsigned int)made);
+    return made;
+}
+
+/* fresh: just opened, so already at the start. Not every format takes a jump well, so none is made then. */
+static void go_to(int32_t position_ms, bool fresh)
+{
+    song.replay = 0;
+    song.recent_at = 0;
+    song.done = false;
+    song.written = 0;
+    song.last[0] = song.last[1] = 0;
+    rate_reset();
+    eq_reset();
+    song.base = position_ms > 0 ? (int64_t)position_ms * song.out_rate / 1000 : 0;
+    if (position_ms > 0 || !fresh)
+        decoder_seek(position_ms > 0 ? position_ms : 0);
+}
+
+static bool remember(unsigned int frames)
+{
+    if (song.recent_size >= frames)
+        return true;
+    int32_t *more = realloc(song.recent, (size_t)frames * 8);
+    if (!more)
+        return false;
+    song.recent = more;
+    song.recent_size = frames;
+    song.recent_at = 0;
+    song.replay = 0;
+    return true;
+}
+
+/* The way out takes so many frames in a second: how the song comes to have as many. */
+static bool suit(unsigned int out, bool fitted)
+{
+    bool ok = !fitted || rate_set(song.rate, out);
+    song.out_rate = out;
+    song.fitted = fitted && ok; /* without a filter nothing may go through it */
+    song.step = fitted ? 1 : out / song.rate;
+    song.fresh.raised = (int)song.step;
+    song.fresh.fitted = song.fitted;
+    return ok;
+}
+
+typedef enum { NO_WAY, SAME_RATE, OTHER_RATE } way_out;
+
+/* The way out for this song. Only headphones may turn out to have another rate than the one asked for. Then the place in the song, which
+ * is counted in frames of the way out, is counted anew; what was made for the old rate and not heard yet is read from the song again. */
+static way_out open_out(void)
+{
+    if (!ao_open(output_rate(song.rate)) || !remember(ao_buffer()))
+        return NO_WAY;
+    unsigned int is = ao_rate(), was = song.out_rate;
+    bool fitted = ao_fixed() && is != song.rate, same = is == was && fitted == song.fitted;
+    if (!same) {
+        int64_t sent = song.base + song.written;
+        int32_t heard = (int32_t)((sent - song.replay) * 1000 / was);
+        if (!suit(is, fitted)) {
+            ao_close(); /* so that nothing is sent there as it is */
+            return NO_WAY;
+        }
+        eq_rate(is);
+        song.base = sent * is / was;
+        song.written = 0;
+        if (song.replay)
+            go_to(heard, false);
+    }
+    pthread_mutex_lock(&lock); /* nobody may see the way it goes now with the rate of the one before */
+    learned = learned || !ao_arrived() || seen.out_rate != (int)is;
+    seen.out_rate = (int)is;
+    if (!song.crossing) {
+        seen.raised = song.fresh.raised;
+        seen.fitted = fitted;
+    }
+    ao_arrive();
+    pthread_mutex_unlock(&lock);
+    return same ? SAME_RATE : OTHER_RATE;
+}
+
+static void use_info(const decoder_info *info)
+{
+    song.rate = (unsigned int)info->rate;
+    song.gain = info->gain_db != 0 ? powf(10, info->gain_db / 20) : 1;
+    /* Never push a loud song into clipping. */
+    if (song.gain > 1 && song.gain * (info->peak > 0 ? info->peak : 1) > 1)
+        song.gain = info->peak > 0 && info->peak < 1 ? 1 / info->peak : 1;
+    song.follows[0] = '\0';
+    song.fresh.duration_ms = info->duration_ms;
+    song.fresh.gain_db = song.gain == 1 ? 0 : 20 * log10f(song.gain);
+}
+
+static bool send(const int32_t *frames, unsigned int count)
+{
+    if (!ao_write(frames, count))
+        return false;
+    for (unsigned int i = 0; i < count && song.recent_size; ++i) {
+        memcpy(song.recent + song.recent_at * 2, frames + i * 2, 8);
+        song.recent_at = (song.recent_at + 1) % song.recent_size;
+    }
+    return true;
+}
+
+/* Nothing of the same kind follows: the last thousandth of a second, which was still waiting for what is behind it. */
+static void send_rest(void)
+{
+    static int32_t rest[RATE_MOST * 2];
+    int n = song.fitted ? rate_end(rest) : 0;
+    if (n <= 0)
+        return;
+    eq_run(rest, (unsigned int)n);
+    if (send(rest, (unsigned int)n))
+        song.written += n;
+}
+
+/* The song is read to its end, but about half a second of it is still to be heard: time enough to open the next one and
+ * keep the sound flowing. The decoder takes only one song at a time, so there is no way back from here. */
+static bool go_on(char *path, size_t size)
+{
+    char next[1024];
+    decoder_info info;
+    pthread_mutex_lock(&lock);
+    bool any = next_path[0] && !ask.play && !ask.seek && !song.crossing && song.base + song.written > 0;
+    snprintf(next, sizeof(next), "%s", any ? next_path : "");
+    if (any) {
+        next_path[0] = '\0';
+        next_told = false;
+    }
+    pthread_mutex_unlock(&lock);
+    if (!any)
+        return false;
+    uint64_t from = now_ms();
+    decoder_close();
+    song.open = false;
+    ao_kind way = song.remade ? song.way : ao_way();
+    bool narrow = song.remade ? song.narrow : way == AO_WIRELESS;
+    if (!decoder_open(next, narrow, &info))
+        return false;
+    unsigned int out = output_rate((unsigned int)info.rate);
+    if (!out || (out != song.out_rate && !ao_fixed())) {
+        decoder_close();
+        return false;
+    }
+    bool alike = song.rate == (unsigned int)info.rate; /* then even their frames are worked out as those of one song */
+    if (!alike)
+        send_rest();
+    song.open = true;
+    song.remade = info.remade;
+    song.narrow = narrow;
+    song.way = way;
+    use_info(&info);
+    if (!alike && !suit(song.out_rate, ao_fixed() && song.rate != song.out_rate)) {
+        decoder_close();
+        song.open = false;
+        return false;
+    }
+    song.fresh.song = hash_text(next);
+    song.old_ms = (int32_t)((song.base + song.written) * 1000 / song.out_rate);
+    song.base = song.written = 0;
+    snprintf(song.old_path, sizeof(song.old_path), "%s", path);
+    snprintf(path, size, "%s", next);
+    song.crossing = true;
+    guard_soon("player: on to the next song without a break, opened in %d ms", (int)(now_ms() - from));
+    if (!ao_delay()) { /* it took so long that the sound ran dry: a fresh start, like any first song. If that fails, so does the next write */
+        guard_soon("player: that was too long, the sound starts again");
+        ao_stop();
+        open_out();
+    }
+    return true;
+}
+
+static player_state open_as(const char *path, int32_t position_ms, ao_kind way, bool narrow)
+{
+    close_song();
+    decoder_info info;
+    if (!decoder_open(path, narrow, &info))
+        return PLAYER_BAD_FILE;
+    song.open = true;
+    song.remade = info.remade;
+    song.narrow = narrow;
+    song.way = way;
+    unsigned int out = output_rate((unsigned int)info.rate);
+    if (!out) {
+        note("song failed: %s | no output for %d Hz", path_name(path), info.rate);
+        return PLAYER_BAD_FILE;
+    }
+    use_info(&info);
+    suit(out, false);
+    eq_rate(out);
+    if (info.duration_ms > 0 && position_ms >= info.duration_ms)
+        position_ms = 0;
+    pthread_mutex_lock(&lock);
+    if (!ask.play)
+        seen.duration_ms = info.duration_ms;
+    seen.out_rate = way == AO_WIRELESS ? 0 : (int)out; /* headphones may have a rate of their own */
+    seen.raised = song.fresh.raised;
+    seen.fitted = false;
+    seen.gain_db = song.fresh.gain_db;
+    seen.song = hash_text(path);
+    pthread_mutex_unlock(&lock);
+    if (open_out() == NO_WAY)
+        return PLAYER_BAD_AUDIO;
+    go_to(position_ms, true);
+    return PLAYER_PLAYING;
+}
+
+static player_state open_song(const char *path, int32_t position_ms)
+{
+    ao_kind way = ao_way();
+    player_state state = open_as(path, position_ms, way, way == AO_WIRELESS);
+    if (state == PLAYER_BAD_AUDIO && song.remade && !song.narrow) /* a small DAC may not take 176.4 kHz, but all take 44.1 */
+        state = open_as(path, position_ms, way, true);
+    return state;
+}
+
+/* Keeps the frames that were cut off, so nothing is lost when the song goes on. */
+static void hold(void)
+{
+    if (ao_wireless()) { /* what is on its way there is still heard, so nothing has to come again; silence follows at once */
+        for (int i = 0; i < 40 && ao_delay() && ao_rest(); ++i)
+            usleep(10000);
+        ao_stop();
+        return;
+    }
+    unsigned int cut = ao_delay();
+    ao_stop();
+    song.replay = song.replay ? song.replay : cut > song.recent_size ? song.recent_size : cut;
+}
+
+static bool replay(void)
+{
+    if (!song.replay)
+        return true;
+    unsigned int count = song.replay, size = song.recent_size, from = (song.recent_at + size - count) % size;
+    int32_t *copy = malloc((size_t)count * 8);
+    if (!copy)
+        return false;
+    for (unsigned int i = 0; i < count; ++i)
+        memcpy(copy + i * 2, song.recent + (from + i) % size * 2, 8);
+    song.replay = 0;
+    bool ok = send(copy, count);
+    free(copy);
+    return ok;
+}
+
+/* For the trace: why the music starts, stops, or falters. Times are those of the song. */
+static int32_t place(void)
+{
+    return song.out_rate ? (int32_t)((song.base + song.written) * 1000 / song.out_rate) : 0;
+}
+
+/* The end of a DSD song and the beginning of the next are made of each other's bits, where one runs on into the other. */
+static void tell_next(void)
+{
+    if (!song.remade || song.done || song.fresh.duration_ms - place() > 1000)
+        return;
+    char next[sizeof(next_path)];
+    pthread_mutex_lock(&lock);
+    snprintf(next, sizeof(next), "%s", next_path);
+    pthread_mutex_unlock(&lock);
+    if (strcmp(next, song.follows)) {
+        snprintf(song.follows, sizeof(song.follows), "%s", next);
+        decoder_follow(next);
     }
 }
 
-void player_seek_ms(uint32_t target_ms)
+/* A block takes a moment to read. When it takes long, what is still waiting to be played runs out. */
+#define SLOW_MS 250
+static void *run(void *unused)
 {
-    player_state_t st = (player_state_t)atomic_load(&current_state);
-    if (st == PLAYER_PLAYING || st == PLAYER_PAUSED || st == PLAYER_LOADING) {
-        uint32_t dur = atomic_load(&current_duration_ms);
-        if (dur > 500U && target_ms >= dur)
-            target_ms = dur - 500U;
-        if (target_ms > (uint32_t)INT_MAX)
-            target_ms = (uint32_t)INT_MAX;
-        atomic_store(&seek_requested_ms, (int)target_ms);
+    (void)unused;
+    /* Sound goes before drawing and scanning, but not before everything: a real-time thread could hold up the system. */
+    if (setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -12))
+        note("the player runs at normal priority");
+    static int32_t block[BLOCK * 2];
+    static char path[1024];
+    player_state state = PLAYER_IDLE;
+    bool paused = false, sleeping = true;
+    int empty = 0;
+    uint64_t quiet_since = now_ms();
+
+    for (;;) {
+        pthread_mutex_lock(&lock);
+        while (!ask.quit && !ask.play && !ask.seek && !ask.pause_set && state != PLAYER_PLAYING) {
+            if (sleeping) {
+                pthread_cond_wait(&wake, &lock);
+                continue;
+            }
+            struct timespec until;
+            pthread_mutex_unlock(&lock);
+            int more = ao_rest();
+            clock_gettime(CLOCK_MONOTONIC, &until);
+            until.tv_nsec += more * 1000000L;
+            until.tv_sec += more ? until.tv_nsec / 1000000000 : 1;
+            until.tv_nsec %= 1000000000;
+            pthread_mutex_lock(&lock);
+            if (ask.quit || ask.play || ask.seek || ask.pause_set)
+                break;
+            pthread_cond_timedwait(&wake, &lock, &until);
+            if (now_ms() - quiet_since > SLEEP_AFTER_MS)
+                break;
+        }
+        bool quit = ask.quit, play = ask.play, seek = ask.seek, set = ask.pause_set;
+        int32_t position = ask.position_ms;
+        if (play)
+            snprintf(path, sizeof(path), "%s", ask.path);
+        if (set || play)
+            paused = ask.paused;
+        bool other_way = song.remade && song.way != ao_way(); /* it may need another rate there */
+        bool broke = state == PLAYER_BAD_AUDIO; /* and a jump, which also comes with every new way for the sound, is a new beginning */
+        if (seek && !play && (broke || ((song.crossing || !song.open || other_way) && (state == PLAYER_PLAYING || state == PLAYER_PAUSED || state == PLAYER_ENDED)))) {
+            /* The jump is meant for the song that is heard, and the decoder has left that already. */
+            if (song.crossing) {
+                if (!next_told)
+                    snprintf(next_path, sizeof(next_path), "%s", path);
+                snprintf(path, sizeof(path), "%s", song.old_path);
+            }
+            if (seen.duration_ms > 0 && position >= seen.duration_ms) /* its end, not its beginning */
+                position = seen.duration_ms - 1;
+            play = true;
+        }
+        ask.play = ask.seek = ask.pause_set = false;
+        pthread_mutex_unlock(&lock);
+        if (quit)
+            break;
+
+        if (play) {
+            ao_stop();
+            uint64_t from = now_ms();
+            state = open_song(path, position);
+            guard_soon("player: a song from %d ms%s, opened in %d ms", position, paused ? ", paused" : "", (int)(now_ms() - from));
+            sleeping = false;
+            empty = 0;
+            if (state == PLAYER_PLAYING && paused)
+                state = PLAYER_PAUSED;
+            quiet_since = now_ms();
+            publish(state, state == PLAYER_PLAYING || state == PLAYER_PAUSED);
+        } else if (seek && (state == PLAYER_PLAYING || state == PLAYER_PAUSED || state == PLAYER_ENDED) && song.open) {
+            ao_stop();
+            decoder_info again;
+            bool ended = state == PLAYER_ENDED;
+            if (ended && !decoder_open(path, song.narrow, &again)) /* what is left after the end can't be trusted to jump */
+                state = PLAYER_BAD_FILE;
+            else {
+                guard_soon("player: jumps from %d to %d ms", place(), position);
+                go_to(position, ended);
+                empty = 0;
+                state = paused ? PLAYER_PAUSED : PLAYER_PLAYING;
+                if (!paused) {
+                    if (open_out() == NO_WAY)
+                        state = PLAYER_BAD_AUDIO;
+                    sleeping = false;
+                }
+            }
+            quiet_since = now_ms();
+            publish(state, state == PLAYER_PLAYING || state == PLAYER_PAUSED);
+        } else if (set && paused && state == PLAYER_PLAYING) {
+            hold();
+            state = PLAYER_PAUSED;
+            guard_soon("player: paused at %d ms", place());
+            quiet_since = now_ms();
+            publish(state, true);
+        } else if (set && !paused && state == PLAYER_PAUSED) {
+            guard_soon("player: goes on at %d ms", place());
+            state = open_out() != NO_WAY && replay() ? PLAYER_PLAYING : PLAYER_BAD_AUDIO;
+            sleeping = false;
+            publish(state, state == PLAYER_PLAYING);
+        }
+
+        if (state != PLAYER_PLAYING) {
+            if (!sleeping && now_ms() - quiet_since > SLEEP_AFTER_MS) {
+                ao_sleep();
+                sleeping = true;
+            }
+            continue;
+        }
+
+        uint64_t asked = now_ms();
+        tell_next();
+        int n = song.done ? -1 : next_block(block), took = (int)(now_ms() - asked);
+        if (took >= SLOW_MS || (n > 0 && empty * 5 >= SLOW_MS))
+            guard_soon("player: waited %d ms for the song at %d ms", took + empty * 5, place());
+        if (n > 0) {
+            empty = 0;
+            if (!send(block, (unsigned int)n)) {
+                /* One fresh start covers a hiccup; a second failure is shown. */
+                ao_close();
+                way_out way = open_out();
+                if (way == OTHER_RATE) { /* the block is of no use there */
+                    go_to(place(), false);
+                    continue;
+                }
+                if (way == NO_WAY || !send(block, (unsigned int)n)) {
+                    state = PLAYER_BAD_AUDIO;
+                    quiet_since = now_ms();
+                    publish(state, false);
+                    continue;
+                }
+            }
+            song.written += n;
+            publish(state, true);
+        } else if (n == 0 && ++empty <= 200) {
+            struct timespec nap = {.tv_nsec = 5000000};
+            nanosleep(&nap, NULL);
+        } else {
+            /* Let the last bit be heard, still listening for requests. */
+            if (!song.done)
+                guard_soon("player: over at %d of %d ms", place(), (int)seen.duration_ms);
+            if (!song.done && go_on(path, sizeof(path))) {
+                empty = 0;
+                continue;
+            }
+            if (!song.done)
+                send_rest();
+            song.done = true;
+            unsigned int left = ao_delay();
+            publish(state, true);
+            if (left > song.out_rate / 100 && ++empty < 400) {
+                ao_rest(); /* wireless headphones go on, or they would need a moment for the next song */
+                struct timespec nap = {.tv_nsec = 10000000};
+                nanosleep(&nap, NULL);
+            } else {
+                ao_stop();
+                state = song.base + song.written == 0 ? PLAYER_BAD_FILE : PLAYER_ENDED;
+                quiet_since = now_ms();
+                publish(state, false);
+            }
+        }
     }
+    close_song();
+    ao_close();
+    rate_free();
+    free(song.recent);
+    memset(&song, 0, sizeof(song));
+    return NULL;
 }
 
-bool player_is_seeking(void)
+bool player_start(void (*changed)(void))
 {
-    return atomic_load(&seek_requested_ms) >= 0 || atomic_load(&seek_in_progress);
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&wake, &attr);
+    pthread_condattr_destroy(&attr);
+    notify = changed;
+    memset(&ask, 0, sizeof(ask));
+    memset(&seen, 0, sizeof(seen));
+    next_path[0] = '\0';
+    running = pthread_create(&thread, NULL, run, NULL) == 0;
+    return running;
 }
 
 void player_stop(void)
 {
-    pthread_mutex_lock(&cmd_lock);
-    has_pending_play = false;
-    pending_gen++;
-    atomic_store(&stop_requested, true);
-    atomic_store(&pause_requested, false);
-    atomic_store(&seek_requested_ms, -1);
-    atomic_store(&seek_in_progress, false);
-    pthread_cond_signal(&cmd_cond);
-    pthread_mutex_unlock(&cmd_lock);
-    atomic_store(&current_elapsed_ms, 0U);
-    atomic_store(&current_duration_ms, 0U);
-    atomic_store(&current_state, PLAYER_IDLE);
+    if (!running)
+        return;
+    pthread_mutex_lock(&lock);
+    ask.quit = true;
+    pthread_cond_signal(&wake);
+    pthread_mutex_unlock(&lock);
+    pthread_join(thread, NULL);
+    running = false;
 }
 
-int player_set_volume(unsigned int volume_percent)
+unsigned int player_play(const char *path, int32_t position_ms, bool paused)
 {
-    if (volume_percent > 100U)
-        volume_percent = 100U;
-    atomic_store(&current_volume, volume_percent);
-    pthread_mutex_lock(&dac_lock);
-    int rc = apply_volume_locked(volume_percent);
-    pthread_mutex_unlock(&dac_lock);
-    return rc;
+    pthread_mutex_lock(&lock);
+    snprintf(ask.path, sizeof(ask.path), "%s", path);
+    ask.position_ms = position_ms > 0 ? position_ms : 0;
+    ask.play = true;
+    ask.seek = false;
+    ask.pause_set = false;
+    next_path[0] = '\0';
+    ask.paused = paused;
+    seen.state = PLAYER_OPENING;
+    seen.position_ms = ask.position_ms;
+    seen.duration_ms = 0;
+    seen_limit_ms = ask.position_ms;
+    unsigned int serial = ++seen.serial;
+    pthread_cond_signal(&wake);
+    pthread_mutex_unlock(&lock);
+    return serial;
 }
 
-unsigned int player_get_volume(void)
+void player_next(const char *path)
 {
-    return atomic_load(&current_volume);
+    pthread_mutex_lock(&lock);
+    snprintf(next_path, sizeof(next_path), "%s", path);
+    next_told = true;
+    pthread_mutex_unlock(&lock);
 }
 
-player_state_t player_get_state(uint32_t *elapsed_ms, uint32_t *duration_ms, int *sample_rate)
+void player_pause(bool paused)
 {
-    if (elapsed_ms)
-        *elapsed_ms = atomic_load(&current_elapsed_ms);
-    if (duration_ms)
-        *duration_ms = atomic_load(&current_duration_ms);
-    if (sample_rate)
-        *sample_rate = atomic_load(&current_rate);
-    return (player_state_t)atomic_load(&current_state);
+    pthread_mutex_lock(&lock);
+    ask.paused = paused;
+    ask.pause_set = true;
+    pthread_cond_signal(&wake);
+    pthread_mutex_unlock(&lock);
 }
 
-const char *player_get_last_error(void)
+void player_seek(int32_t position_ms)
 {
-    static _Thread_local char snap[64];
-    pthread_mutex_lock(&err_lock);
-    snprintf(snap, sizeof(snap), "%s", last_player_err[0] ? last_player_err : "DAC error");
-    pthread_mutex_unlock(&err_lock);
-    return snap;
+    pthread_mutex_lock(&lock);
+    ask.position_ms = position_ms > 0 ? position_ms : 0;
+    if (!ask.play) {
+        ask.seek = true;
+        if (seen.state == PLAYER_BAD_AUDIO) /* it is tried again: until that is over nothing has failed */
+            seen.state = PLAYER_OPENING;
+    }
+    seen.position_ms = ask.position_ms;
+    seen_limit_ms = ask.position_ms;
+    pthread_cond_signal(&wake);
+    pthread_mutex_unlock(&lock);
+}
+
+player_status player_get(void)
+{
+    pthread_mutex_lock(&lock);
+    player_status s = seen;
+    if (!ao_arrived())
+        s.out_rate = 0;
+    if (s.state == PLAYER_PLAYING) {
+        int64_t at = s.position_ms + (int64_t)(now_ms() - seen_at);
+        s.position_ms = (int32_t)(at < seen_limit_ms ? at : seen_limit_ms > s.position_ms ? seen_limit_ms : s.position_ms);
+    }
+    if (s.duration_ms > 0 && s.position_ms > s.duration_ms)
+        s.position_ms = s.duration_ms;
+    pthread_mutex_unlock(&lock);
+    return s;
 }

@@ -115,7 +115,7 @@ func writeAtomic(path string, data []byte) error {
 func fetchAndRenderPlayerCover(client *http.Client, cacheDir, videoID, thumbURL string) (CoverResult, error) {
 	key := safeCoverKey(videoID)
 	dir := filepath.Join(cacheDir, "covers")
-	fullPath := filepath.Join(dir, key+".full.bgra")
+	fullPath := filepath.Join(dir, key+".full3.bgra")
 	dotPath := filepath.Join(dir, key+".dot.bgra")
 	metaPath := filepath.Join(dir, key+".meta")
 
@@ -286,15 +286,48 @@ func extractRimakataPalette(sumR, sumG, sumB, sumW float64) (washHex, accentHex 
 	return washHex, accentHex
 }
 
-// renderFullPlayerBGRA renders Rimakata's full-bleed 360x360 Now Playing background:
-// sharp cover art on top smoothly fading into a dark tinted ground on the lower half.
+func rimakataSmooth(from, to, v float64) float64 {
+	t := (v - from) / (to - from)
+	if t < 0 {
+		t = 0
+	} else if t > 1 {
+		t = 1
+	}
+	return t * t * (3 - 2*t)
+}
+
+func rimakataHSL(h, s, l float64) (uint8, uint8, uint8) {
+	shifts := [3]float64{0, 8, 4}
+	var rgb [3]uint8
+	a := s * math.Min(l, 1-l)
+	for i, sh := range shifts {
+		k := math.Mod(sh+h/30.0, 12.0)
+		m := math.Min(math.Min(k-3.0, 9.0-k), 1.0)
+		if m < -1.0 {
+			m = -1.0
+		}
+		v := math.Round(255.0 * (l - a*m))
+		if v < 0 {
+			v = 0
+		} else if v > 255 {
+			v = 255
+		}
+		rgb[i] = uint8(v)
+	}
+	return rgb[0], rgb[1], rgb[2]
+}
+
+// renderFullPlayerBGRA renders Rimakata's exact FADE_SCREEN 360x360 Now Playing background.
 func renderFullPlayerBGRA(src image.Image, size int) ([]byte, string, string) {
 	b := src.Bounds()
 	ox, oy, side := squareCropBounds(src)
 	out := make([]byte, size*size*4)
 
 	var sumR, sumG, sumB, sumW float64
-	// First pass: quick color sample for dark ground tint
+	var weight [24]float64
+	total := 0.0
+	pixels := 0
+	// First pass: color sample matching Rimakata palette_from + wash/accent extraction
 	for y := 0; y < size; y += 6 {
 		sy := float64(oy) + (float64(y)+0.5)*float64(side)/float64(size) - 0.5
 		for x := 0; x < size; x += 6 {
@@ -303,9 +336,27 @@ func renderFullPlayerBGRA(src image.Image, size int) ([]byte, string, string) {
 			rf, gf, bf := float64(r)/255.0, float64(g)/255.0, float64(bl)/255.0
 			mx := math.Max(rf, math.Max(gf, bf))
 			mn := math.Min(rf, math.Min(gf, bf))
+			d := mx - mn
+			pixels++
+			if d >= 0.08 {
+				l := (mx + mn) * 0.5
+				s := d / (1.0 - math.Abs(2.0*l-1.0) + 1e-9)
+				var h float64
+				if mx == rf {
+					h = math.Mod((gf-bf)/d+6.0, 6.0)
+				} else if mx == gf {
+					h = (bf-rf)/d + 2.0
+				} else {
+					h = (rf-gf)/d + 4.0
+				}
+				k := int(h*4.0) % 24
+				w := s * (1.0 - math.Abs(2.0*l-1.0))
+				weight[k] += w
+				total += w
+			}
 			sat := 0.0
 			if mx > 0.05 {
-				sat = (mx - mn) / mx
+				sat = d / mx
 			}
 			if sat > 0.18 && mx > 0.18 {
 				w := sat*sat*mx + 0.05
@@ -317,35 +368,36 @@ func renderFullPlayerBGRA(src image.Image, size int) ([]byte, string, string) {
 		}
 	}
 	washHex, accentHex := extractRimakataPalette(sumR, sumG, sumB, sumW)
-	var wr, wg, wb uint8
-	_, _ = fmt.Sscanf(washHex, "%02X%02X%02X", &wr, &wg, &wb)
-	// Ground at bottom of Now Playing is very dark tinted (like Rimakata layar.png)
-	gr := float64(wr) * 0.28
-	gg := float64(wg) * 0.28
-	gb := float64(wb) * 0.28
+	best := 0
+	for k := 1; k < 24; k++ {
+		if weight[k] > weight[best] {
+			best = k
+		}
+	}
+	grey := pixels > 0 && total < float64(pixels)*0.02
+	hue := float64(best)*15.0 + 7.5
+	sat := 1.0
+	if grey {
+		sat = 0.06
+	}
+	gr8, gg8, gb8 := rimakataHSL(hue, 0.55*sat, 0.09)
+	gr, gg, gb := uint32(gr8), uint32(gg8), uint32(gb8)
 
 	for y := 0; y < size; y++ {
 		sy := float64(oy) + (float64(y)+0.5)*float64(side)/float64(size) - 0.5
-		// Smooth cosine vignette: slight dim at top (for battery/chevron), clear art y=30..135, dark fade y=135..275
-		t := 0.0
-		if y < 50 {
-			u := float64(50-y) / 50.0
-			t = 0.35 * u * u
-		} else if y > 110 {
-			u := float64(y-110) / 165.0
-			if u > 1.0 {
-				u = 1.0
-			}
-			t = 0.5*(1.0-math.Cos(u*math.Pi))*0.90 + 0.05
-		}
+		top := 0.58 * (1.0 - rimakataSmooth(0, 95, float64(y)))
+		bot := 0.84 * rimakataSmooth(30, 195, float64(y))
+		t := math.Max(0.32, math.Max(top, bot))
+		k := uint32(t * 256.0)
+		inv := 256 - k
 		for x := 0; x < size; x++ {
 			sx := float64(ox) + (float64(x)+0.5)*float64(side)/float64(size) - 0.5
 			r, g, bl := sampleBilinear(src, b, sx, sy)
-			rr := uint8(math.Round(float64(r)*(1.0-t) + gr*t))
-			rg := uint8(math.Round(float64(g)*(1.0-t) + gg*t))
-			rb := uint8(math.Round(float64(bl)*(1.0-t) + gb*t))
+			rr := (uint32(r)*inv + gr*k) >> 8
+			rg := (uint32(g)*inv + gg*k) >> 8
+			rb := (uint32(bl)*inv + gb*k) >> 8
 			off := (y*size + x) * 4
-			pixel := uint32(0xFF)<<24 | uint32(rr)<<16 | uint32(rg)<<8 | uint32(rb)
+			pixel := uint32(0xFF)<<24 | rr<<16 | rg<<8 | rb
 			binary.LittleEndian.PutUint32(out[off:off+4], pixel)
 		}
 	}

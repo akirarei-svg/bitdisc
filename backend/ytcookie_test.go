@@ -79,4 +79,32 @@ func TestParseYTMusicBrowseTracksAndCollections(t *testing.T) {
 	if len(cols) != 1 || cols[0].BrowseID != "VLPL123456" || cols[0].Title != "Malam Santai" {
 		t.Fatalf("unexpected collections: %+v", cols)
 	}
+
+	albSample := []byte(`{"contents":{"items":[
+		{"musicTwoRowItemRenderer":{"title":{"runs":[{"text":"Album A"}]},"subtitle":{"runs":[{"text":"Artist"}]},"navigationEndpoint":{"browseEndpoint":{"browseId":"MPREb_abc123"}}}},
+		{"musicTwoRowItemRenderer":{"title":{"runs":[{"text":"Album B"}]},"subtitle":{"runs":[{"text":"Artist"}]},"navigationEndpoint":{"browseEndpoint":{"browseId":"FEmusic_library_privately_owned_release_detail_xyz"}}}},
+		{"musicTwoRowItemRenderer":{"title":{"runs":[{"text":"Album C"}]},"subtitle":{"runs":[{"text":"Artist"}]},"navigationEndpoint":{"browseEndpoint":{"browseId":"VLOLAK5uy_test"}}}},
+		{"musicTwoRowItemRenderer":{"title":{"runs":[{"text":"Skip Hub"}]},"subtitle":{"runs":[{"text":"Hub"}]},"navigationEndpoint":{"browseEndpoint":{"browseId":"FEmusic_liked_albums"}}}}
+	]}}`)
+	albs, err := parseYTMusicBrowseCollections(albSample, "albums", 10)
+	if err != nil {
+		t.Fatalf("parse albums error: %v", err)
+	}
+	if len(albs) != 3 {
+		t.Fatalf("expected 3 albums, got %d: %+v", len(albs), albs)
+	}
+
+	contSample := []byte(`{"contents":{"section":[
+		{"musicResponsiveListItemRenderer":{
+			"playlistItemData":{"videoId":"2TEAh5SHZGs"},
+			"flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Song 1"}]}}}]
+		}},
+		{"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"TOK_PAGE_2"}}}}
+	]}}`)
+	seen := make(map[string]bool)
+	var paged []Track
+	added, tok, err := parseYTMusicBrowseTracksPage(contSample, seen, 600, &paged)
+	if err != nil || added != 1 || tok != "TOK_PAGE_2" {
+		t.Fatalf("unexpected continuation parse: added=%d tok=%q err=%v", added, tok, err)
+	}
 }

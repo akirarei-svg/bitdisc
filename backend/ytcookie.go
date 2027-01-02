@@ -419,20 +419,19 @@ func extractBrowseEndpointID(m map[string]any) string {
 	return found
 }
 
-func parseYTMusicBrowseTracks(raw []byte, maxItems int) ([]Track, error) {
+func parseYTMusicBrowseTracksPage(raw []byte, seen map[string]bool, maxItems int, out *[]Track) (int, string, error) {
 	var root any
 	if err := json.Unmarshal(raw, &root); err != nil {
-		return nil, err
+		return 0, "", err
 	}
 	if maxItems <= 0 {
-		maxItems = 80
+		maxItems = 600
 	}
-	seen := make(map[string]bool)
-	var out []Track
+	before := len(*out)
 
 	var walk func(node any)
 	walk = func(node any) {
-		if len(out) >= maxItems {
+		if len(*out) >= maxItems {
 			return
 		}
 		switch v := node.(type) {
@@ -443,7 +442,7 @@ func parseYTMusicBrowseTracks(raw []byte, maxItems int) ([]Track, error) {
 					title, artist, dur := parseResponsiveListItem(r)
 					if title != "" {
 						seen[vid] = true
-						out = append(out, Track{
+						*out = append(*out, Track{
 							ID:          vid,
 							Title:       title,
 							Artist:      artist,
@@ -461,7 +460,7 @@ func parseYTMusicBrowseTracks(raw []byte, maxItems int) ([]Track, error) {
 					artist, dur := parseInnertubeMeta(joinRunsText(r["subtitle"]))
 					if title != "" {
 						seen[vid] = true
-						out = append(out, Track{
+						*out = append(*out, Track{
 							ID:          vid,
 							Title:       title,
 							Artist:      artist,
@@ -482,7 +481,52 @@ func parseYTMusicBrowseTracks(raw []byte, maxItems int) ([]Track, error) {
 		}
 	}
 	walk(root)
-	return out, nil
+	return len(*out) - before, extractBrowseContinuation(root), nil
+}
+
+func extractBrowseContinuation(root any) string {
+	var tok string
+	var walk func(node any)
+	walk = func(node any) {
+		if tok != "" {
+			return
+		}
+		switch v := node.(type) {
+		case map[string]any:
+			if ncd, ok := v["nextContinuationData"].(map[string]any); ok {
+				if t, _ := ncd["continuation"].(string); t != "" {
+					tok = t
+					return
+				}
+			}
+			if cir, ok := v["continuationItemRenderer"].(map[string]any); ok {
+				if ep, ok := cir["continuationEndpoint"].(map[string]any); ok {
+					if cc, ok := ep["continuationCommand"].(map[string]any); ok {
+						if t, _ := cc["token"].(string); t != "" {
+							tok = t
+							return
+						}
+					}
+				}
+			}
+			for _, child := range v {
+				walk(child)
+			}
+		case []any:
+			for _, child := range v {
+				walk(child)
+			}
+		}
+	}
+	walk(root)
+	return tok
+}
+
+func parseYTMusicBrowseTracks(raw []byte, maxItems int) ([]Track, error) {
+	seen := make(map[string]bool)
+	var out []Track
+	_, _, err := parseYTMusicBrowseTracksPage(raw, seen, maxItems, &out)
+	return out, err
 }
 
 func parseResponsiveListItem(r map[string]any) (title, artist string, dur int) {
@@ -552,15 +596,22 @@ func parseYTMusicBrowseCollections(raw []byte, kind string, maxItems int) ([]Col
 		if bid == "" || seen[bid] {
 			return false
 		}
-		// Skip YT Music "New playlist" / generic hub links
-		if strings.HasPrefix(bid, "FEmusic_") && bid != "FEmusic_liked_videos" {
+		// Skip YT Music "New playlist" / generic hub links (keep privately owned album/artist detail IDs)
+		if strings.HasPrefix(bid, "FEmusic_") &&
+			bid != "FEmusic_liked_videos" &&
+			!strings.HasPrefix(bid, "FEmusic_library_privately_owned_release_detail") &&
+			!strings.HasPrefix(bid, "FEmusic_library_privately_owned_artist_detail") {
 			return false
 		}
 		switch kind {
 		case "playlists":
 			return strings.HasPrefix(bid, "VL") || strings.HasPrefix(bid, "PL") || bid == "FEmusic_liked_videos"
 		case "albums":
-			return strings.HasPrefix(bid, "MPREb_") || strings.HasPrefix(bid, "OLAK") || strings.HasPrefix(bid, "FEmusic_library_privately_owned_release_detail")
+			return strings.HasPrefix(bid, "MPREb_") ||
+				strings.HasPrefix(bid, "VLMPREb_") ||
+				strings.HasPrefix(bid, "OLAK") ||
+				strings.HasPrefix(bid, "VLOLAK") ||
+				strings.HasPrefix(bid, "FEmusic_library_privately_owned_release_detail")
 		case "artists":
 			return strings.HasPrefix(bid, "UC") || strings.HasPrefix(bid, "MPLAUC") || strings.HasPrefix(bid, "FEmusic_library_privately_owned_artist_detail")
 		default:
@@ -622,13 +673,80 @@ func parseYTMusicBrowseCollections(raw []byte, kind string, maxItems int) ([]Col
 }
 
 func ytMusicBrowseTracks(client *http.Client, cookie YTCookie, browseID string) ([]Track, error) {
-	raw, err := postYTMusicAuth(client, cookie, "browse", map[string]any{
-		"browseId": browseID,
-	})
-	if err != nil {
-		return nil, err
+	const maxItems = 600
+	const maxPages = 15
+	seen := make(map[string]bool)
+	usedTok := make(map[string]bool)
+	var out []Track
+	var nextTok string
+	pages := 0
+	for page := 1; page <= maxPages && len(out) < maxItems; page++ {
+		var payload map[string]any
+		if page == 1 {
+			payload = map[string]any{"browseId": browseID}
+		} else {
+			if nextTok == "" || usedTok[nextTok] {
+				break
+			}
+			usedTok[nextTok] = true
+			payload = map[string]any{"continuation": nextTok}
+		}
+		raw, err := postYTMusicAuth(client, cookie, "browse", payload)
+		if err != nil {
+			if page == 1 {
+				return nil, err
+			}
+			logEvent("BROWSE tracks cont bid=%s page=%d err=%v", browseID, page, err)
+			break
+		}
+		added, tok, perr := parseYTMusicBrowseTracksPage(raw, seen, maxItems, &out)
+		if perr != nil {
+			if page == 1 {
+				return nil, perr
+			}
+			break
+		}
+		pages = page
+		nextTok = tok
+		if tok == "" || (page > 1 && added == 0) {
+			break
+		}
 	}
-	return parseYTMusicBrowseTracks(raw, 80)
+	logEvent("BROWSE tracks bid=%s pages=%d total=%d more=%v", browseID, pages, len(out), nextTok != "")
+	return out, nil
+}
+
+func debugSampleBrowseIDs(raw []byte, limit int) string {
+	var root any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return "unmarshal-err"
+	}
+	seen := make(map[string]bool)
+	var ids []string
+	var walk func(node any)
+	walk = func(node any) {
+		if len(ids) >= limit {
+			return
+		}
+		switch v := node.(type) {
+		case map[string]any:
+			if be, ok := v["browseEndpoint"].(map[string]any); ok {
+				if bid, _ := be["browseId"].(string); bid != "" && !seen[bid] {
+					seen[bid] = true
+					ids = append(ids, bid)
+				}
+			}
+			for _, child := range v {
+				walk(child)
+			}
+		case []any:
+			for _, child := range v {
+				walk(child)
+			}
+		}
+	}
+	walk(root)
+	return strings.Join(ids, ",")
 }
 
 func ytMusicBrowseCollections(client *http.Client, cookie YTCookie, kind, browseID string) ([]CollectionItem, error) {
@@ -646,6 +764,9 @@ func ytMusicBrowseCollections(client *http.Client, cookie YTCookie, kind, browse
 			return parseYTMusicBrowseCollections(raw2, kind, 60)
 		}
 	}
+	if err == nil && len(items) == 0 && kind == "albums" {
+		logEvent("BROWSE albums empty bid=%s sample_bids=[%s]", browseID, debugSampleBrowseIDs(raw, 10))
+	}
 	return items, err
 }
 
@@ -661,4 +782,157 @@ func ytMusicSetLike(client *http.Client, cookie YTCookie, videoID string, like b
 		"target": map[string]any{"videoId": videoID},
 	})
 	return err
+}
+
+func ytMusicAddToPlaylist(client *http.Client, cookie YTCookie, playlistID, videoID string) error {
+	pid := strings.TrimPrefix(strings.TrimSpace(playlistID), "VL")
+	if pid == "" || !validVideoID.MatchString(videoID) {
+		return errors.New("invalid playlist or video id")
+	}
+	_, err := postYTMusicAuth(client, cookie, "browse/edit_playlist", map[string]any{
+		"playlistId": pid,
+		"actions": []map[string]any{
+			{"action": "ACTION_ADD_VIDEO", "addedVideoId": videoID},
+		},
+	})
+	return err
+}
+
+type TrackMeta struct {
+	AlbumName  string
+	AlbumID    string
+	ArtistName string
+	ArtistID   string
+}
+
+func parseTrackMetaJSON(raw []byte, videoID string) TrackMeta {
+	var root any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return TrackMeta{}
+	}
+	var meta TrackMeta
+	inspectRuns := func(node any) {
+		m, ok := node.(map[string]any)
+		if !ok {
+			return
+		}
+		runs, ok := m["runs"].([]any)
+		if !ok {
+			return
+		}
+		for _, r := range runs {
+			rm, ok := r.(map[string]any)
+			if !ok {
+				continue
+			}
+			txt, _ := rm["text"].(string)
+			txt = sanitizeField(txt)
+			nav, ok := rm["navigationEndpoint"].(map[string]any)
+			if !ok {
+				continue
+			}
+			be, ok := nav["browseEndpoint"].(map[string]any)
+			if !ok {
+				continue
+			}
+			bid, _ := be["browseId"].(string)
+			bid = sanitizeField(bid)
+			if bid == "" {
+				continue
+			}
+			if meta.ArtistID == "" && (strings.HasPrefix(bid, "UC") || strings.HasPrefix(bid, "MPLAUC")) {
+				meta.ArtistID = bid
+				meta.ArtistName = txt
+			} else if meta.AlbumID == "" && (strings.HasPrefix(bid, "MPREb_") || strings.HasPrefix(bid, "OLAK")) {
+				meta.AlbumID = bid
+				meta.AlbumName = txt
+			}
+		}
+	}
+	var walk func(node any)
+	walk = func(node any) {
+		if meta.ArtistID != "" && meta.AlbumID != "" {
+			return
+		}
+		switch v := node.(type) {
+		case map[string]any:
+			if pv, ok := v["playlistPanelVideoRenderer"].(map[string]any); ok {
+				vid, _ := pv["videoId"].(string)
+				if videoID == "" || vid == videoID {
+					inspectRuns(pv["longBylineText"])
+					if menu, ok := pv["menu"].(map[string]any); ok {
+						walk(menu)
+					}
+				}
+				return
+			}
+			if mi, ok := v["menuNavigationItemRenderer"].(map[string]any); ok {
+				if nav, ok := mi["navigationEndpoint"].(map[string]any); ok {
+					if be, ok := nav["browseEndpoint"].(map[string]any); ok {
+						bid, _ := be["browseId"].(string)
+						bid = sanitizeField(bid)
+						if meta.AlbumID == "" && (strings.HasPrefix(bid, "MPREb_") || strings.HasPrefix(bid, "OLAK")) {
+							meta.AlbumID = bid
+						} else if meta.ArtistID == "" && (strings.HasPrefix(bid, "UC") || strings.HasPrefix(bid, "MPLAUC")) {
+							meta.ArtistID = bid
+						}
+					}
+				}
+				return
+			}
+			for _, child := range v {
+				walk(child)
+			}
+		case []any:
+			for _, elem := range v {
+				walk(elem)
+			}
+		}
+	}
+	walk(root)
+	return meta
+}
+
+func ytMusicTrackMeta(client *http.Client, cookie YTCookie, videoID string) (TrackMeta, error) {
+	if !validVideoID.MatchString(videoID) {
+		return TrackMeta{}, errors.New("invalid video id")
+	}
+	var raw []byte
+	var err error
+	if cookie.Valid {
+		raw, err = postYTMusicAuth(client, cookie, "next", map[string]any{"videoId": videoID})
+	} else {
+		payload := map[string]any{
+			"context": map[string]any{
+				"client": map[string]any{
+					"clientName":    "WEB_REMIX",
+					"clientVersion": "1.20250101.00.00",
+					"hl":            "en",
+					"gl":            "US",
+				},
+			},
+			"videoId": videoID,
+		}
+		body, merr := json.Marshal(payload)
+		if merr != nil {
+			return TrackMeta{}, merr
+		}
+		req, rerr := http.NewRequest(http.MethodPost, ytmOrigin+"/youtubei/v1/next?prettyPrint=false", bytes.NewReader(body))
+		if rerr != nil {
+			return TrackMeta{}, rerr
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", ytmOrigin)
+		req.Header.Set("User-Agent", ytWebUA)
+		resp, derr := client.Do(req)
+		if derr != nil {
+			return TrackMeta{}, derr
+		}
+		defer resp.Body.Close()
+		raw, err = io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	}
+	if err != nil {
+		return TrackMeta{}, err
+	}
+	return parseTrackMetaJSON(raw, videoID), nil
 }

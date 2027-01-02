@@ -409,6 +409,8 @@ func serveLoop(appDir string) int {
 		}
 		if cov, cerr := fetchAndRenderPlayerCover(apiClient, cfg.CacheDir, coverKey, turl); cerr == nil {
 			out.send("COVER", trackID, cov.FullPath, cov.DotPath, cov.WashHex, cov.AccentHex)
+		} else {
+			logEvent("COVER %s err=%v", trackID, cerr)
 		}
 	}
 
@@ -730,6 +732,46 @@ func serveLoop(appDir string) int {
 				}()
 			}(bctx, kind, browseID, useSpotify)
 
+		case "ADD_TO_PL":
+			if len(parts) < 3 {
+				continue
+			}
+			pid := strings.TrimSpace(parts[1])
+			vid := strings.TrimSpace(parts[2])
+			wg.Add(1)
+			go func(p, v string) {
+				defer wg.Done()
+				c := loadYTCookie(appDir)
+				if !c.Valid {
+					out.send("PL_ERR", "Cookie YT Music tidak valid")
+					return
+				}
+				if err := ytMusicAddToPlaylist(apiClient, c, p, v); err != nil {
+					logEvent("ADD_TO_PL pl=%s vid=%s err=%v", p, v, err)
+					out.send("PL_ERR", shortError(err))
+					return
+				}
+				logEvent("ADD_TO_PL pl=%s vid=%s ok", p, v)
+				out.send("PL_ADDED", p, v)
+			}(pid, vid)
+
+		case "TRACK_META":
+			if len(parts) < 2 {
+				continue
+			}
+			vid := strings.TrimSpace(parts[1])
+			wg.Add(1)
+			go func(v string) {
+				defer wg.Done()
+				c := loadYTCookie(appDir)
+				meta, err := ytMusicTrackMeta(apiClient, c, v)
+				if err != nil {
+					logEvent("TRACK_META %s err=%v", v, err)
+					return
+				}
+				out.send("TRACK_META", v, meta.AlbumName, meta.AlbumID, meta.ArtistName, meta.ArtistID)
+			}(vid)
+
 		case "LIKE":
 			if len(parts) < 3 {
 				continue
@@ -794,14 +836,8 @@ func serveLoop(appDir string) int {
 					}
 					return
 				}
-				if busyNet.Load() > 0 {
-					return
-				}
 				thumbSem <- struct{}{}
 				defer func() { <-thumbSem }()
-				if busyNet.Load() > 0 {
-					return
-				}
 				cacheKey := k
 				if isSpotifyTrackID(v) {
 					tid := strings.TrimPrefix(v, "sp:")
@@ -824,6 +860,9 @@ func serveLoop(appDir string) int {
 				}
 				if cov, err := fetchAndRenderThumb(apiClient, cfg.CacheDir, cacheKey, v, u, mid); err == nil {
 					out.send("THUMB", k, cov.ThumbPath, cov.MidPath, cov.WashHex)
+				} else {
+					logEvent("THUMB key=%s vid=%s err=%v", k, v, err)
+					out.send("THUMB_ERR", k)
 				}
 			}(key, vid, turl, needMid)
 
@@ -848,6 +887,12 @@ func serveLoop(appDir string) int {
 					return
 				}
 				out.send("SEARCH_CLEAR", "")
+				type artistHit struct{ name, bid, thumb string }
+				artCh := make(chan artistHit, 1)
+				go func() {
+					n, b, u := searchInnertubeArtist(apiClient, q)
+					artCh <- artistHit{name: n, bid: b, thumb: u}
+				}()
 				var tracks []Track
 				var err error
 				if spOK, _ := spAuth.Status(); getSource() == "spotify" && spOK {
@@ -867,6 +912,15 @@ func serveLoop(appDir string) int {
 					return
 				}
 				logEvent("SEARCH %q ok count=%d", q, len(tracks))
+				select {
+				case ah := <-artCh:
+					if ah.name != "" && ah.thumb != "" {
+						out.send("SEARCH_ARTIST", ah.name, ah.thumb, ah.bid)
+					}
+				case <-time.After(800 * time.Millisecond):
+				case <-ctx.Done():
+					return
+				}
 				for _, t := range tracks {
 					if ctx.Err() != nil {
 						return
