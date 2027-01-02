@@ -137,6 +137,111 @@ func (c *CacheStore) Prune(maxTracks int, keepID string) {
 	}
 }
 
+func (c *CacheStore) PruneOlderThan(maxAge time.Duration, keepID string) (audioRemoved, coversRemoved int) {
+	if maxAge <= 0 {
+		return 0, 0
+	}
+	cutoff := time.Now().Add(-maxAge)
+	keepKey := ""
+	if keepID != "" {
+		keepKey = safeCoverKey(keepID)
+	}
+	c.mu.Lock()
+	keepPath := ""
+	if keepID != "" {
+		if kt, ok := c.tracks[keepID]; ok {
+			keepPath = filepath.Clean(kt.Path)
+		}
+	}
+	changed := false
+	newOrdered := c.ordered[:0]
+	for _, id := range c.ordered {
+		t, ok := c.tracks[id]
+		if !ok {
+			changed = true
+			continue
+		}
+		if id == keepID {
+			newOrdered = append(newOrdered, id)
+			continue
+		}
+		if _, err := os.Stat(t.Path + ".downloading"); err == nil {
+			newOrdered = append(newOrdered, id)
+			continue
+		}
+		fi, err := os.Stat(t.Path)
+		if err != nil {
+			delete(c.tracks, id)
+			changed = true
+			continue
+		}
+		if fi.ModTime().Before(cutoff) {
+			if os.Remove(t.Path) == nil {
+				audioRemoved++
+			}
+			delete(c.tracks, id)
+			changed = true
+			continue
+		}
+		newOrdered = append(newOrdered, id)
+	}
+	c.ordered = newOrdered
+	if changed {
+		c.saveLocked()
+	}
+	c.mu.Unlock()
+
+	if entries, err := os.ReadDir(c.dir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			ext := strings.ToLower(filepath.Ext(name))
+			if ext != ".m4a" && ext != ".mp3" && ext != ".ogg" && ext != ".flac" {
+				continue
+			}
+			full := filepath.Clean(filepath.Join(c.dir, name))
+			if keepPath != "" && full == keepPath {
+				continue
+			}
+			if keepID != "" && strings.HasPrefix(name, spotifySafeFileID(keepID)+".") {
+				continue
+			}
+			if _, err := os.Stat(full + ".downloading"); err == nil {
+				continue
+			}
+			if fi, err := e.Info(); err == nil && fi.ModTime().Before(cutoff) {
+				if os.Remove(full) == nil {
+					audioRemoved++
+				}
+			}
+		}
+	}
+
+	covDir := filepath.Join(c.dir, "covers")
+	if entries, err := os.ReadDir(covDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			if strings.HasSuffix(name, ".part") {
+				continue
+			}
+			if keepKey != "" && strings.HasPrefix(name, keepKey+".") {
+				continue
+			}
+			if fi, err := e.Info(); err == nil && fi.ModTime().Before(cutoff) {
+				if os.Remove(filepath.Join(covDir, name)) == nil {
+					coversRemoved++
+				}
+			}
+		}
+	}
+	return audioRemoved, coversRemoved
+}
+
 func (c *CacheStore) List() []Track {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -263,6 +368,8 @@ func serveLoop(appDir string) int {
 	apiClient := newHTTPClient(appDir, cfg, 45*time.Second)
 	dlClient := newHTTPClient(appDir, cfg, 180*time.Second)
 	var busyNet atomic.Int32
+	var activeTrackID atomic.Value
+	activeTrackID.Store("")
 	logEvent("serve start appDir=%s proxy=%q dns=%v time=%s", appDir, cfg.ProxyURL, readResolvNameservers(), time.Now().Format(time.RFC3339))
 
 	var metaMu sync.Mutex
@@ -427,6 +534,28 @@ func serveLoop(appDir string) int {
 	thumbSem := make(chan struct{}, 2)
 	localThumbSem := make(chan struct{}, 1)
 	var wg sync.WaitGroup
+	cleanerDone := make(chan struct{})
+	if !cfg.OfflineCache {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			const cleanEvery = 10 * time.Minute
+			tk := time.NewTicker(cleanEvery)
+			defer tk.Stop()
+			for {
+				select {
+				case <-cleanerDone:
+					return
+				case <-tk.C:
+					keep, _ := activeTrackID.Load().(string)
+					a, cv := cache.PruneOlderThan(cleanEvery, keep)
+					if a > 0 || cv > 0 {
+						logEvent("CACHE auto-clean audio=%d covers=%d keep=%s", a, cv, keep)
+					}
+				}
+			}
+		}()
+	}
 
 	cancelActiveFetch := func(keepPrefetchID string) (bool, chan struct{}, chan struct{}, string) {
 		fetchMu.Lock()
@@ -946,6 +1075,7 @@ func serveLoop(appDir string) int {
 				continue
 			}
 			id := strings.TrimSpace(parts[1])
+			activeTrackID.Store(id)
 			genStr := "0"
 			if len(parts) >= 3 && strings.TrimSpace(parts[2]) != "" {
 				genStr = strings.TrimSpace(parts[2])
@@ -1372,6 +1502,7 @@ func serveLoop(appDir string) int {
 			}()
 		}
 	}
+	close(cleanerDone)
 	fetchMu.Lock()
 	if fetchCancel != nil {
 		fetchCancel()

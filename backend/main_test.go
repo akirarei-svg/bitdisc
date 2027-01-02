@@ -4,7 +4,10 @@ import (
 	"encoding/hex"
 	"image"
 	"image/color"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestDeriveWPAPSK(t *testing.T) {
@@ -95,5 +98,78 @@ func TestRenderCircularBGRA(t *testing.T) {
 	}
 	if len(hex) != 6 {
 		t.Fatalf("expected 6-char hex accent, got %q", hex)
+	}
+}
+
+func TestCachePruneOlderThan(t *testing.T) {
+	dir := t.TempDir()
+	covDir := filepath.Join(dir, "covers")
+	if err := os.MkdirAll(covDir, 0o755); err != nil {
+		t.Fatalf("mkdir covers: %v", err)
+	}
+	store := newCacheStore(dir)
+	oldTime := time.Now().Add(-15 * time.Minute)
+	newTime := time.Now().Add(-2 * time.Minute)
+
+	writeAged := func(path string, when time.Time) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+		if err := os.Chtimes(path, when, when); err != nil {
+			t.Fatalf("chtimes %s: %v", path, err)
+		}
+	}
+
+	keepID := "keep1234567"
+	oldID := "old12345678"
+	dlID := "dl123456789"
+	freshID := "new12345678"
+
+	keepAudio := filepath.Join(dir, keepID+".m4a")
+	oldAudio := filepath.Join(dir, oldID+".m4a")
+	dlAudio := filepath.Join(dir, dlID+".m4a")
+	freshAudio := filepath.Join(dir, freshID+".m4a")
+	orphanAudio := filepath.Join(dir, "orphan12345.mp3")
+	writeAged(keepAudio, oldTime)
+	writeAged(oldAudio, oldTime)
+	writeAged(dlAudio, oldTime)
+	writeAged(dlAudio+".downloading", oldTime)
+	writeAged(freshAudio, newTime)
+	writeAged(orphanAudio, oldTime)
+
+	store.Put(Track{ID: keepID, Path: keepAudio})
+	store.Put(Track{ID: oldID, Path: oldAudio})
+	store.Put(Track{ID: dlID, Path: dlAudio})
+	store.Put(Track{ID: freshID, Path: freshAudio})
+
+	keepCov := filepath.Join(covDir, safeCoverKey(keepID)+".full3.bgra")
+	oldCov := filepath.Join(covDir, safeCoverKey(oldID)+".thumb.bgra")
+	partCov := filepath.Join(covDir, safeCoverKey(oldID)+".thumb.bgra.part")
+	freshCov := filepath.Join(covDir, safeCoverKey(freshID)+".thumb.bgra")
+	writeAged(keepCov, oldTime)
+	writeAged(oldCov, oldTime)
+	writeAged(partCov, oldTime)
+	writeAged(freshCov, newTime)
+
+	audioRemoved, coversRemoved := store.PruneOlderThan(10*time.Minute, keepID)
+	if audioRemoved != 2 || coversRemoved != 1 {
+		t.Fatalf("removed audio=%d covers=%d, want 2 and 1", audioRemoved, coversRemoved)
+	}
+	for _, shouldExist := range []string{keepAudio, dlAudio, freshAudio, keepCov, partCov, freshCov} {
+		if _, err := os.Stat(shouldExist); err != nil {
+			t.Fatalf("expected %s to remain: %v", shouldExist, err)
+		}
+	}
+	for _, shouldBeGone := range []string{oldAudio, orphanAudio, oldCov} {
+		if _, err := os.Stat(shouldBeGone); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be deleted, stat err=%v", shouldBeGone, err)
+		}
+	}
+	if _, ok := store.Get(keepID); !ok {
+		t.Fatalf("expected keepID to stay in index")
+	}
+	if _, ok := store.Get(oldID); ok {
+		t.Fatalf("expected oldID to be removed from index")
 	}
 }
